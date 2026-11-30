@@ -351,6 +351,36 @@ over the limit — and the log says `slot context shift, n_keep = 5, n_left = 20
 n_discard = 1021`. The `done_reason: 'length'` comes from `num_predict`, not from the context,
 so it is no marker either.
 
+**Thinking is the default, and `think` leaves a measurable marker** (fA-2500/fA-2502,
+measured 2026-11-30). `qwen3.5:27b` reports the capability `thinking` (RENDERER/PARSER
+`qwen3.5`). Omitting the `think` key behaves **exactly like `think: true`** — measured on
+the same question: without the key the reply carries a `thinking` field of 2,099 characters,
+burns the whole `num_predict: 600` (`done_reason: length`) and leaves 149 characters of
+answer; with `think: false` the same question is finished after 126 tokens
+(`done_reason: stop`, 540 characters). So a `num_predict` cap **without** `think: false`
+turns a loud timeout into a silent empty field with HTTP 200.
+
+The marker, for reading a past request after the fact: `think: false` makes ollama's
+qwen3.5 renderer insert an empty thinking block, which costs a **constant +11 characters
+and +2 tokens** in the prompt the server builds — independent of message length (measured
+three times, 88→99 and 149→160 characters). That is how the 11:06 incident was decided
+retroactively: its `prompt_len` of 28,826 / 9,472 tokens matched the `think: false` form of
+the identical body (28,815 / 9,470 without the key), cross-read from both ends.
+
+**Why a marker was needed at all: the DEBUG log carries no request body.** Per request
+ollama logs only `msg="llama-server completion request" media=0 prompt_len=N` — no
+`options`, no `think`, no `keep_alive`. The lines that do mention thinking
+(`init: chat template, thinking = 0`, `template selection … chat_template="[tools thinking
+…]"`) fall at **load** time and only say what the model can do. Anything about a single
+call's parameters has to be inferred from the prompt length, or it is unmeasured — say so
+rather than guessing.
+
+Related, from the same incident: a 300 s wall clock on the caller's side allows roughly
+`(300 − prompt_seconds) × 43` ≈ **12,700** tokens for `qwen3.5:27b` on this host (43.1 t/s,
+stable over five minutes). A `num_predict` budget above that can never bind — the clock
+always wins, and the two limits do not know about each other. The 11:06 run produced 12,580
+tokens and was still going.
+
 One level down the same applies: both TEI containers run with `--auto-truncate`. Telltale sign
 in the monitoring DB: `prompt_tokens` stuck at exactly half the slot size.
 
