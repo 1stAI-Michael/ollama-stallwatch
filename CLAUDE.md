@@ -457,6 +457,26 @@ Stall mode (orthogonal to confidence):
   Testfall der Probe selbst aufgedeckt: Fall 11 war zunächst auch ohne Auflösung
   grün, weil Vorgänger-Name und erwartetes Modell dasselbe waren.
 - **Process Logger**: liest `/proc/<host_pid>/{stat,status}` fuer ollama serve + runner alle 10s; berechnet CPU% als Delta ueber Intervall. Heartbeat-Write alle 60s auch ohne Delta. Negative CPU% (PID-reuse) werden auf 0 geclampt.
+
+  **Die Rolle `runner` fehlte vom 05.11. bis zum 30.11.2026** (fA-2505): `system_metrics`
+  trug nur noch `serve`, während die GPU mit 100 % rechnete — der Chart war voll, nichts
+  wurde rot. Zwei unabhängige Gründe, beide behoben: es wurden nur die Kinder des
+  **Haupt-Threads** gelesen (`/proc/<serve>/task/<serve>/children`), während Go den
+  Unterprozess von einem beliebigen Thread aus startet (gemessen: task 2621, nicht 1960);
+  und der `comm`-Filter verlangte `ollama`, während der Runner seit 0.40.6
+  **`llama-server`** heißt. Gegenmessung 30.11.2026: alte Logik `[]`, neue Logik
+  `[(21104, 'llama-server')]`. Die Auswahl steckt jetzt an genau **einer** Stelle
+  (`get_runner_pids`), damit nicht zwei Filter auseinanderlaufen.
+
+  Kontrollfall: `PROBE_OHNE_THREAD_SUCHE=1 python3 tests/probe_runner_pids.py` stellt die
+  alte Suche her, und dann **müssen** die Fälle 2 und 5 rot werden. Der `comm`-Teil ist
+  damit **nicht** gegengeprüft — er steckt in derselben Fassung; Fall 3 und 4 belegen ihn,
+  der Schalter dreht ihn nicht um. Steht so im Kopf der Probe, damit niemand aus einem
+  grünen Kontrollfall mehr schliesst als er trägt.
+
+  Rückwirkend ist nichts zu heilen: die Zeilen aus diesen 25 Tagen fehlen. Wer
+  `system_metrics` in dem Zeitraum nach der Last des Rechenprozesses auswertet, sieht nur
+  `ollama serve` — den Verwalter, nicht den Rechner.
 - **Stall Detector**: alle 5s; drei parallele Kriterien (strict/loose/ghost) — siehe REST-API-Section oben. Bei Open: gleichzeitig `mode` (A/B basierend auf MAX(util) der letzten 60s) und `client_ip` (most-recent /api/generate Request der letzten 5min) erfasst. Stack-Dump (Threads, /proc kernel-stacks via sudo, gdb backtrace) nach `monitoring/stalls/<ts>_pid<N>.txt`. Sudoers in `/etc/sudoers.d/ollama-monitor`. Bei Detector-Restart werden orphan-Events automatisch geschlossen.
 - **Retention**: tiered — raw for 24 h, 5 s buckets for 7 days, 60 s buckets for 360 days.
   Run by `monitoring/retention.py` via the systemd timer `ollama-monitor-retention.timer`

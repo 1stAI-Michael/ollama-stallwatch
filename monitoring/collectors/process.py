@@ -43,15 +43,71 @@ def get_serve_pid():
     return pid if pid > 0 else None
 
 
-def get_runner_pids(serve_pid):
-    """Children of ollama serve where comm = 'ollama'."""
-    children_path = Path(f"/proc/{serve_pid}/task/{serve_pid}/children")
-    if not children_path.exists():
-        return []
+# fA-2505: der Runner wurde ab dem 05.11.2026 nicht mehr gefunden — system_metrics
+# enthielt nur noch 'serve', waehrend die GPU rechnete. Zwei unabhaengige Gruende:
+#
+#   1  Es wurden nur die Kinder des HAUPT-Threads gelesen
+#      (/proc/<serve>/task/<serve>/children). Go startet den Unterprozess aber von
+#      einem beliebigen Thread aus — gemessen 30.11.2026: der Runner stand unter
+#      task 2621, nicht unter task 1960 (dem Haupt-Thread).
+#   2  Der comm-Filter verlangte comm == "ollama". Seit 0.40.6 heisst der Runner
+#      "llama-server"; er waere also auch gefunden verworfen worden.
+#
+# Gegenmessung am 30.11.2026:  alte Logik -> []   neue Logik -> [(21104,'llama-server')]
+# Das scheitert nicht, es antwortet nur anders: 'serve' lief weiter, der Chart war
+# voll, nichts wurde rot.
+RUNNER_COMMS = ("llama-server", "ollama")
+
+
+def runner_pids_fuer(serve_pid, proc_root=Path("/proc"), ueber_alle_threads=True):
+    """PIDs der Kinder von serve — ueber ALLE Threads, nicht nur den Haupt-Thread.
+
+    `ueber_alle_threads=False` stellt die alte Logik her; das ist der Kontrollfall
+    der Probe (PROBE_OHNE_THREAD_SUCHE=1).
+    """
+    task_dir = proc_root / str(serve_pid) / "task"
+    if ueber_alle_threads:
+        try:
+            threads = sorted(task_dir.iterdir())
+        except OSError:
+            return []
+    else:
+        threads = [task_dir / str(serve_pid)]
+    pids = []
+    for thread in threads:
+        datei = thread / "children"
+        try:
+            inhalt = datei.read_text()
+        except OSError:
+            continue
+        for stueck in inhalt.split():
+            try:
+                pid = int(stueck)
+            except ValueError:
+                continue
+            if pid not in pids:
+                pids.append(pid)
+    return pids
+
+
+def ist_runner(pid, proc_root=Path("/proc")):
+    """Nur echte Runner-Unterprozesse, keine fluechtigen `docker exec`.
+
+    Bewusst eine Liste erlaubter Namen und kein "alles ausser docker exec":
+    sonst zaehlt der naechste Fremdprozess unter serve als Runner mit.
+    """
     try:
-        return [int(x) for x in children_path.read_text().split()]
-    except Exception:
-        return []
+        comm = (proc_root / str(pid) / "comm").read_text().strip()
+    except OSError:
+        return False
+    return comm in RUNNER_COMMS
+
+
+def get_runner_pids(serve_pid):
+    """Kinder von ollama serve, die ein Runner sind (ueber alle Threads)."""
+    ueber_alle = os.environ.get("PROBE_OHNE_THREAD_SUCHE") != "1"
+    return [p for p in runner_pids_fuer(serve_pid, ueber_alle_threads=ueber_alle)
+            if ist_runner(p)]
 
 
 def read_proc_stat(pid):
@@ -135,14 +191,11 @@ def main():
 
             now = time.monotonic()
             targets = [("serve", serve_pid)]
+            # Die Auswahl (alle Threads + erlaubte comm-Namen) steckt in
+            # get_runner_pids(); hier wird nicht nachgefiltert, damit es nur EINE
+            # Stelle gibt, die entscheidet, was ein Runner ist (fA-2505).
             for rpid in get_runner_pids(serve_pid):
-                # Only count actual runner subprocesses (skip transient docker exec)
-                try:
-                    comm = Path(f"/proc/{rpid}/comm").read_text().strip()
-                    if comm == "ollama":
-                        targets.append(("runner", rpid))
-                except Exception:
-                    pass
+                targets.append(("runner", rpid))
 
             host_load1 = read_loadavg()
             host_mem = read_mem_used_mib()
