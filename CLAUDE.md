@@ -425,6 +425,37 @@ Stall mode (orthogonal to confidence):
 
 - **GPU Logger**: Pollt `nvidia-smi` alle 10s, schreibt nur bei Wertaenderung (Delta-Logging)
 - **Log Parser**: Folgt `docker compose logs ollama`, extrahiert Modell, Prompt-Tokens, Dauer, Client-IP. Erkennt sowohl offizielle Modelle (`library/`) als auch Community-Modelle (z.B. `alibayram/medgemma`).
+
+  **Woher der Modellname kommt — und warum er vor dem 30.11.2026 teils falsch ist**
+  (fA-2503). Die GIN-Zeile einer Anfrage nennt kein Modell; der Name wird aus den
+  Scheduler-Zeilen davor erschlossen. Bis 30.11.2026 war die einzige Quelle
+  `runner.name=registry.ollama.ai/…`. 0.40.6 schreibt dieselben Meldungen aber in
+  44 von 192 Fällen **ohne** dieses Feld — dann stand nur `runner.model=<Blob>` da,
+  und der Parser liess den Namen des **vorigen** Runners stehen. Die Spalte trug
+  also nicht NULL, sondern einen falschen Namen (gemessen: die Zeile 11:06:37 des
+  30.11. trug `gemma3:27b`, gelaufen ist `qwen3.5:27b`; ein phi3-Fehlschlag stand
+  als `gemma2:2b`). Seit `tests/probe_logparser_modell.py` gilt:
+
+  - Primärquelle sind die **Pro-Anfrage**-Zeilen `loading first model` und
+    `evaluating already loaded` — 138 Stück gegen 139 Inferenz-GIN-Zeilen im
+    Protokollauszug, und sie tragen den Blob auch bei `Load failed`.
+  - Der Blob wird über den Manifest-Baum aufgelöst: `[ollama] models_dir` in
+    `monitoring/config.toml`. Fehlt der Schlüssel, bleibt alles wie vorher — andere
+    Hosts der Flotte sind unberührt.
+  - **Nicht bestimmbar heisst NULL, nicht „wie vorher".** Ein geratener Name wäre
+    eine zweite Wahrheit; eine Lücke ist eine fehlende Messung.
+  - Grenze, die bleibt: zwei gleichzeitige Anfragen auf **verschiedene** Modelle
+    sind aus dem Protokoll nicht trennbar — die GIN-Zeile nennt kein Modell.
+  - **Alte Zeilen werden nicht korrigiert.** Der Blob steht in der DB nicht drin, die
+    Information ist weg. Wer `ollama_requests` vor dem 30.11.2026 17:12 UTC nach
+    Modell auswertet, rechnet auf teils falschen Etiketten; Dauer, Status, Zeit und
+    Prompt-Tokens sind unberührt.
+
+  Kontrollfall: `PROBE_OHNE_BLOB_AUFLOESUNG=1 python3 tests/probe_logparser_modell.py`
+  schaltet die Auflösung ab, und dann **müssen** die 9 im Kopf der Probe genannten
+  Fälle rot werden (gemessen 30.11.2026). Genau dieser Schalter hat einen stumpfen
+  Testfall der Probe selbst aufgedeckt: Fall 11 war zunächst auch ohne Auflösung
+  grün, weil Vorgänger-Name und erwartetes Modell dasselbe waren.
 - **Process Logger**: liest `/proc/<host_pid>/{stat,status}` fuer ollama serve + runner alle 10s; berechnet CPU% als Delta ueber Intervall. Heartbeat-Write alle 60s auch ohne Delta. Negative CPU% (PID-reuse) werden auf 0 geclampt.
 - **Stall Detector**: alle 5s; drei parallele Kriterien (strict/loose/ghost) — siehe REST-API-Section oben. Bei Open: gleichzeitig `mode` (A/B basierend auf MAX(util) der letzten 60s) und `client_ip` (most-recent /api/generate Request der letzten 5min) erfasst. Stack-Dump (Threads, /proc kernel-stacks via sudo, gdb backtrace) nach `monitoring/stalls/<ts>_pid<N>.txt`. Sudoers in `/etc/sudoers.d/ollama-monitor`. Bei Detector-Restart werden orphan-Events automatisch geschlossen.
 - **Retention**: tiered — raw for 24 h, 5 s buckets for 7 days, 60 s buckets for 360 days.

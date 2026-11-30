@@ -30,6 +30,11 @@ def load_config():
     cfg["db_path"] = resolve(cfg["db_path"])
     cfg["stalls_dir"] = resolve(cfg["stalls_dir"])
     cfg["ollama"]["compose_file"] = str(resolve(cfg["ollama"]["compose_file"]))
+    # fA-2503: optional. Fehlt der Schluessel, loest der Log-Parser Modell-Blobs
+    # nicht auf und schreibt in diesen Faellen NULL — andere Hosts der Flotte
+    # verhalten sich dadurch genau wie vorher.
+    if cfg["ollama"].get("models_dir"):
+        cfg["ollama"]["models_dir"] = str(resolve(cfg["ollama"]["models_dir"]))
     return cfg
 
 

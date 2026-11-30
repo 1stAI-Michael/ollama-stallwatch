@@ -16,6 +16,13 @@ sudo_path = "/usr/bin/sudo"
 container_name = "ollama"
 # Path to your docker-compose.yml (relative or absolute).
 compose_file = "../docker-compose.yml"
+# fA-2503: ollama's manifest tree ON THE HOST (the container's bind mount).
+# Used to resolve a model blob to a model name when the log line carries only
+# runner.model=<blob> instead of runner.name=<name> — which 0.40.6 does for
+# roughly a quarter of those lines. Leave it out and the model column stays
+# NULL in those cases (a missing measurement), instead of inheriting the
+# previous runner's name (a wrong one).
+models_dir = "../ollama/models/manifests"
 
 [api]
 # Bind address of the dashboard/REST API. On ti-30 this is the TAILNET address,
