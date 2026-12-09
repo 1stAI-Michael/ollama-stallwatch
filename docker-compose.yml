@@ -42,9 +42,37 @@ services:
     # Messungen (2026-10-20_ti30-klinische-referenz-0.19.0-ARCHIV.json).
     #
     # Zurueck heisst: diese Zeile auf 0.19.0, `docker compose up -d ollama`, UND die alte
-    # Referenz zurueckholen - ohne sie meldet die Tagespruefung 12/12 rot.
+    # Referenz zurueckholen - ohne sie meldet `clinical_baseline.py --vergleichen` 12/12 rot.
+    #
+    # KORREKTUR 08.12.2026 (fA-2701): hier stand "die Tagespruefung". Die gibt es auf ti-30
+    # NICHT - kein Timer, kein Cron, kein Dienst ruft clinical_baseline.py oder stack_check.py
+    # (gemessen 08.12.2026: systemctl list-timers --all, /etc/cron.d, crontab -l, grep ueber
+    # /etc/systemd/system und ~/.config/systemd/user; der einzige Timer in der Naehe ist
+    # ollama-monitor-retention.timer, der raeumt die DB auf und prueft keine Antworten).
+    # Der Vergleich ist ein HANDGRIFF. Wer ihn nicht faehrt, bekommt bei einer Abweichung
+    # keine rote Ampel, sondern keine - und das ist der schlimmere Fall.
     # ACHTUNG beim Rueckweg: gpt-oss:20b ist unter 0.40.x nicht lesbar (alte MXFP4-
     # Typkennung 4); das Modell ist am 20.10.2026 auf Ansage entfernt worden.
+    #
+    # 0.40.21 GEMESSEN UND NICHT GENOMMEN, 08.12.2026 (fA-2701). Umstieg 09:09 UTC,
+    # Rueckweg 12:29 UTC auf Michaels Wort "ok Jetzt zurueck auf 0.40.6". Gemessen:
+    #   33 von 60 Referenzantworten geaendert - medgemma 3/12, gemma3 6/12, qwen3.5 5/12,
+    #     qwen3.6 9/12, gemma2 10/12 - deterministisch (dreifach gefahren, 0 von 12
+    #     instabil), bei unveraendertem Modell-Digest. Alle 40 Modelle bleiben lesbar
+    #     (Architektur, Kontextlaenge, Faehigkeiten Zeichen fuer Zeichen gleich).
+    #   Wer nur den Kanarienvogel misst, ueberschaetzt den Schaden; wer nur medgemma
+    #     misst, unterschaetzt ihn.
+    #   Der TRAGENDE Grund ist aber nicht die Zahl: `stabilisieren()` traegt auf 0.40.21
+    #     nicht mehr. Es faengt terminologie-1 dort nicht mehr ein UND verschiebt
+    #     negativ-1 selbst; der Slot-Zustand wirkt auf fuenf Eintraege statt auf einen.
+    #     Eine neue Referenz auf 0.40.21 waere also reproduzierbar und gruen - und wuerde
+    #     einen Slot-Effekt als Modell-Antwort festschreiben.
+    #   Reihenfolge fuer den naechsten Versuch: ERST stabilisieren() auf 0.40.21 wieder
+    #     tragfaehig machen (oder belegen, warum es dort entbehrlich ist), DANN eine
+    #     Referenz. Nicht umgekehrt. Das ist Arbeit an unserem Pruefmittel, nicht an ollama.
+    #   ti11 fuhr am 07.12. auf 0.40.21 und bleibt dort (fA-2677, Nachfrage fA-2722). Die
+    #     Flotte ist damit NICHT gleich: gleicher Tag plus gleicher Digest heisst auf den
+    #     zwei Maschinen jetzt nachweislich verschiedene Antworten.
     image: ollama/ollama:0.40.6
 
     container_name: ollama

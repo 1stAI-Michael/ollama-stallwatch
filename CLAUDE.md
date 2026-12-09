@@ -168,6 +168,33 @@ is fixed before measuring and a cold container no longer differs from a warm one
 is a real finding again; the earlier note "a red after a restart is known and harmless" no longer
 applies.
 
+**And it only holds in an undisturbed window.** The unscored pass fixes the slot state, but a
+*different* model called in between evicts this one, the slot starts over, and what then gets
+measured is the **un**stabilized branch — reported as exactly the entry the control case
+produces. Measured 2026-12-08 (fA-2701): 18 production calls on `qwen3.6:35b-a3b-q4_K_M` fell
+into a medgemma check run, `stabilisieren()` took **510 s** instead of the usual 99 s, and
+`terminologie-1` came back red — on an engine against which the same set had been 12/12 green
+three hours earlier. The practice paid too: those 18 calls took 30–90 s instead of 1.4 s, and the
+red regression smoke they caused halted a rollout (fA-2705). So: compare when no other large
+model is being called, and afterwards ask the monitoring DB whether a call from the
+production caller fell into the measurement window (the probe script names its address; this file
+deliberately does not, because this repo leaves the house) — **a disturbed run does not count, green or
+red**. The quiet window on this host is **00–04 UTC** (zero requests in 14 days, measured
+2026-12-08); a gap during practice hours is not one (on 2026-12-08 at 13:05 the production side
+was quiet for 15 min only because a rollout was halted).
+
+**Counter-test, 2026-12-08 21:13–21:17 UTC in the quiet window** (fA-2701): same model, same
+engine, same reference, nothing else called — **12/12 identical**, and `stabilisieren()` took
+**102.5 s**, back in line with the 99 s of an undisturbed run. Zero production calls fell into the
+window; that was checked against the monitoring DB *after* the run, and the result would have been
+discarded either way had one been there. So the red entry was the disturbance, and a real finding
+on 0.40.6 is ruled out.
+
+What is still not *observed* is the eviction itself on the slot: it is established by exclusion
+plus the pre-run time (102.5 s undisturbed against 510 s disturbed), because `ollama ps` shows the
+state now, not the history. A run with 12 production calls in its window was green, so the
+distinguishing factor is "a large model in rotation", not "load".
+
 **One reference per model.** `BASELINE_MODEL=<tag>` runs the same 12 prompts against another model
 and writes/reads `clinical_baseline_results_<tag>.json`; without the variable everything behaves
 exactly as before and uses `clinical_baseline_results.json`. The per-model filename is a **fix**,
@@ -175,13 +202,14 @@ not a feature: the variable existed before while the reference path was fixed, s
 model and running `--anlegen` silently overwrote the clinical reference. A foreign model can no
 longer write that file — it aborts, even via `BASELINE_REFERENZ`.
 
-Four reference sets exist, all created under 0.40.6 and each carrying its model digest:
+Four **runnable** reference sets exist, all created under 0.40.6 and each carrying its model
+digest; a fifth is dormant:
 
 | Model | why it has one |
 |---|---|
 | `alibayram/medgemma:27b` | the clinical model (2026-10-20) |
 | `gemma3:27b`, `qwen3.5:27b`, `qwen3.6:35b-a3b-q4_K_M` | same engine change as medgemma, and more traffic — Michael 2026-11-03: "Ja, die drei gehören dazu" (fA-1579) |
-| `gemma2:2b` | the cheap canary: loads in seconds, so an engine change can be checked in ~2 min before the big models are touched |
+| `gemma2:2b` | **dormant since 2026-12-08**: the model was deleted on Michael's word (fA-2707 — not called once in 30 days outside tests). Its reference file stays in place on purpose, but the set cannot be run. What is gone with it is the cheap 2-minute pre-check of an engine change — the next one costs a full pass against the three big sets. Re-pulling the tag does not silently restore it: whether the digest is the same is unverified, and a reference only holds for the digest it names |
 
 Only `gemma3:27b` and medgemma actually depend on the slot state — for `qwen3.5` and `qwen3.6` the
 stabilizing control case stays **green**, because cold and warm answers are identical there anyway.
