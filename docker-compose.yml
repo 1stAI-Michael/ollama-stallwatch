@@ -23,7 +23,57 @@ services:
     # Pinned image version (not :latest) for controlled updates.
     # Image-Version gepinnt (nicht :latest), fuer kontrollierte Updates.
     # bis 11-Mai-206 Abstimmung s. Slack 9-Mai 10:09
-    image: ollama/ollama:0.19.0
+    #
+    # UMSTIEG 20.10.2026 auf Michaels Freigabe (fA-1579): "die Aenderunge waren alle
+    # akzeptabel bei medgemma / mach die Umstellung auf 40 Fertig wir Testen mit den
+    # Aerzten alles". Vorher gemessen: 4 von 12 klinischen Antworten weichen ab (5 von 12
+    # ohne die 200-Token-Decke des Referenzsatzes), dreifach reproduzierbar, bei
+    # unveraendertem Modell-Digest.
+    #
+    # Die Abweichung ist NICHT wegkonfigurierbar, und zwar aus zwei verschiedenen Gruenden
+    # je Architektur (gemessen 20.10.2026):
+    #   gemma3 / qwen35 / qwen35moe / nomic-bert -> 0.19.0 fuhr diese ueber ollamas EIGENE
+    #     Go-Engine ("starting ollama engine"), ab 0.30.0 ist der Unterbau entfernt und
+    #     alles laeuft ueber llama.cpp. Ein Implementierungswechsel, kein Schalter.
+    #   gemma2 / llama -> beidseitig llama.cpp, Rest ist Numerik zwischen den Staenden.
+    #
+    # Die klinische Referenz ist nach dem Umstieg NEU angelegt und gilt nur fuer diesen
+    # Stand. Die alte Fassung liegt in der Git-Historie und als ARCHIV-Datei bei den
+    # Messungen (2026-10-20_ti30-klinische-referenz-0.19.0-ARCHIV.json).
+    #
+    # Zurueck heisst: diese Zeile auf 0.19.0, `docker compose up -d ollama`, UND die alte
+    # Referenz zurueckholen - ohne sie meldet `clinical_baseline.py --vergleichen` 12/12 rot.
+    #
+    # KORREKTUR 08.12.2026 (fA-2701): hier stand "die Tagespruefung". Die gibt es auf ti-30
+    # NICHT - kein Timer, kein Cron, kein Dienst ruft clinical_baseline.py oder stack_check.py
+    # (gemessen 08.12.2026: systemctl list-timers --all, /etc/cron.d, crontab -l, grep ueber
+    # /etc/systemd/system und ~/.config/systemd/user; der einzige Timer in der Naehe ist
+    # ollama-monitor-retention.timer, der raeumt die DB auf und prueft keine Antworten).
+    # Der Vergleich ist ein HANDGRIFF. Wer ihn nicht faehrt, bekommt bei einer Abweichung
+    # keine rote Ampel, sondern keine - und das ist der schlimmere Fall.
+    # ACHTUNG beim Rueckweg: gpt-oss:20b ist unter 0.40.x nicht lesbar (alte MXFP4-
+    # Typkennung 4); das Modell ist am 20.10.2026 auf Ansage entfernt worden.
+    #
+    # 0.40.21 GEMESSEN UND NICHT GENOMMEN, 08.12.2026 (fA-2701). Umstieg 09:09 UTC,
+    # Rueckweg 12:29 UTC auf Michaels Wort "ok Jetzt zurueck auf 0.40.6". Gemessen:
+    #   33 von 60 Referenzantworten geaendert - medgemma 3/12, gemma3 6/12, qwen3.5 5/12,
+    #     qwen3.6 9/12, gemma2 10/12 - deterministisch (dreifach gefahren, 0 von 12
+    #     instabil), bei unveraendertem Modell-Digest. Alle 40 Modelle bleiben lesbar
+    #     (Architektur, Kontextlaenge, Faehigkeiten Zeichen fuer Zeichen gleich).
+    #   Wer nur den Kanarienvogel misst, ueberschaetzt den Schaden; wer nur medgemma
+    #     misst, unterschaetzt ihn.
+    #   Der TRAGENDE Grund ist aber nicht die Zahl: `stabilisieren()` traegt auf 0.40.21
+    #     nicht mehr. Es faengt terminologie-1 dort nicht mehr ein UND verschiebt
+    #     negativ-1 selbst; der Slot-Zustand wirkt auf fuenf Eintraege statt auf einen.
+    #     Eine neue Referenz auf 0.40.21 waere also reproduzierbar und gruen - und wuerde
+    #     einen Slot-Effekt als Modell-Antwort festschreiben.
+    #   Reihenfolge fuer den naechsten Versuch: ERST stabilisieren() auf 0.40.21 wieder
+    #     tragfaehig machen (oder belegen, warum es dort entbehrlich ist), DANN eine
+    #     Referenz. Nicht umgekehrt. Das ist Arbeit an unserem Pruefmittel, nicht an ollama.
+    #   ti11 fuhr am 07.12. auf 0.40.21 und bleibt dort (fA-2677, Nachfrage fA-2722). Die
+    #     Flotte ist damit NICHT gleich: gleicher Tag plus gleicher Digest heisst auf den
+    #     zwei Maschinen jetzt nachweislich verschiedene Antworten.
+    image: ollama/ollama:0.40.6
 
     container_name: ollama
     restart: unless-stopped
@@ -52,6 +102,18 @@ services:
       # 2 parallele Slots fuer Request-Batching; MoE profitiert von Parallelitaet.
       OLLAMA_NUM_PARALLEL: "2"
       OLLAMA_MAX_LOADED_MODELS: "2"
+      # ── Kein Weg nach draussen ──
+      # 0.40.x ruft beim Start von sich aus
+      # https://ollama.com/api/experimental/model-recommendations und wiederholt das
+      # alle 4 Stunden; dafuer legt es sich ein id_ed25519-Paar im Modellverzeichnis an.
+      # Gemessen 20.10.2026 im Schatten-Behaelter (fA-1579). Auf einer Maschine mit
+      # klinischen Daten ist das eine Verbindung, die niemand bestellt hat.
+      # Gegenprobe beider Richtungen: ohne die Variable steht "Ollama cloud disabled:
+      # false" im Log und cache/model-recommendations.json wird angelegt; mit ihr
+      # "skipping model recommendations refresh because cloud is disabled" und das
+      # Verzeichnis bleibt leer — bei voll funktionsfaehigem Dienst.
+      # In 0.19.0 wirkungslos (die Funktion gibt es dort nicht) und darum harmlos.
+      OLLAMA_NO_CLOUD: "true"
       # Queue depth: requests wait instead of forcing model unload (default 512).
       # Warteschlange: Requests warten statt Modelle zu entladen (Default 512).
       OLLAMA_MAX_QUEUE: "16"
@@ -90,11 +152,45 @@ services:
       retries: 5
 
   tei-embed:
+    # ABGESCHALTET am 20.10.2026 auf Michaels Ansage (fA-1311 / fA-1575).
+    # Switched off 2026-10-20 — kept, not deleted: a compose profile takes it out of
+    # `docker compose up -d` while the documented state below stays readable in full.
+    # Wieder einschalten: `docker compose --profile aus up -d tei-embed`. Der Modell-Cache
+    # unter ${DATA_ROOT}/tei-embed (2,2 G) ist absichtlich nicht angetastet.
+    #
+    # Grund, gemessen (fA-1575, Antwort des Flows-Lastmanagements 20.10.2026 09:46): der
+    # Endpunkt ti30-embed-cpu steht seit dem 13.10.2026 auf enabled=FALSE — das ist Michaels
+    # eigener Entscheid aus fA-1434 — und zaehlt 0 Anfragen in 30 Tagen; die letzten 37
+    # ueberhaupt am 23./24.09. Kontrollfall derselben Maschine im selben Zeitraum:
+    # ti30-rerank-cpu 18, ti30-combined 30.077. Die Null ist also echt und nicht eine leere
+    # Tabelle. Zweiter Beleg von hier: Open WebUI auf diesem Host embedded lokal mit
+    # all-MiniLM-L6-v2 (RAG_EMBEDDING_MODEL), ruft :8001 also nicht; am 20.10. um 12:20 stand
+    # keine einzige Verbindung auf dem Port.
+    #
+    # Der Deckel unten (12G, Commit 821e995) wurde damit gegenstandslos, BEVOR er je wirkte:
+    # er haette erst beim Neuanlegen gegriffen. Er bleibt als Messung stehen, weil die
+    # Begruendung unabhaengig vom Abschalten gilt — falls der Dienst zurueckkommt, kommt er
+    # mit 12G zurueck.
+    #
+    # Rest-Risiko, ausdruecklich getragen (Michael, 20.10.2026): wer am Lastmanagement vorbei
+    # direkt auf :8001 geht, bekommt ab jetzt "connection refused". Ehrlich dazu: WIR sehen
+    # das nicht von selbst — eine abgewiesene Verbindung wird nirgends protokolliert, sie
+    # faellt nur der Gegenseite auf. Michael: "wenn jemand am lastmanagement vorbei geht
+    # werden wir es dann sehen, das ist besser als es nicht zu wissen."
+    profiles: ["aus"]
     logging: *logdefaults
     # CPU-only Text-Embeddings-Inference (bge-m3) as failover for the GX-10 :8001 endpoint.
     # Same host port 8001 as GX-10 for drop-in compatibility — Coordinator registers TI-30 as backup rank.
     # CPU-only bge-m3-Embedding als Backup fuer GX-10 :8001. Gleicher Host-Port fuer Drop-in-Kompatibilitaet.
-    image: ghcr.io/huggingface/text-embeddings-inference:cpu-latest
+    # fA-652 (Michael, 11.09.2026): festgenagelt auf den Stand, der HIER LAEUFT —
+    # TEI 1.9.3, sha-f9a0643, gebaut 2026-06-22. Auf den DIGEST, nicht auf einen
+    # Versions-Tag: am 11.09. gemessen trugen `cpu-latest` (e65aa131) UND
+    # `cpu-1.9.3` (c26a2262) bereits andere Bits als das laufende Abbild. Ein
+    # blosses Neuanlegen haette die Embedding-Engine also still ausgetauscht —
+    # und Embeddings sind Ergebnis (Tabu ERGEBNIS): das scheitert nicht, es
+    # liefert andere Zahlen. Ein Wechsel gehoert gemessen, nicht mitgenommen:
+    # vorher/nachher `python3 tests/tei_acceptance.py` gegen GX-10.
+    image: ghcr.io/huggingface/text-embeddings-inference@sha256:7f8cbd5fbf27d1ad82450b68ec37e542bbfb0d03e6dc79d6d00242022f2fc4c7
     container_name: tei-embed
     restart: unless-stopped
     networks: [openllm-net]
@@ -113,23 +209,79 @@ services:
       - --model-id=BAAI/bge-m3
       - --max-batch-tokens=8192
       - --max-client-batch-size=64
-      - --auto-truncate
+      # Must read "=false", NOT be left out. In TEI 1.9.3 --auto-truncate takes an optional
+      # value and defaults to TRUE (`--help`: "[default: true]"), unlike TEI 1.5.0 on ti-10
+      # where the bare flag is a boolean defaulting to false. Measured 2026-10-12 (fA-1437):
+      # with the line simply deleted, /info still reported auto_truncate true and an input of
+      # 26003 tokens still answered HTTP 200 with a 1x1024 vector in 32 s — a silent vector
+      # for a text nobody sent. Dropping the flag here would look like compliance and change
+      # nothing.
+      # Diese Zeile muss "=false" heissen, nicht fehlen: in TEI 1.9.3 ist die Flagge
+      # standardmaessig AN. Gegenprobe nach jeder Aenderung: /info zeigt auto_truncate false,
+      # und eine Eingabe ueber 8192 Token MUSS abgelehnt werden (Kontrollfall, muss rot sein).
+      # Folge ist gewollt: bisher still gekuerzte Aufrufe scheitern jetzt laut, der Aufrufer
+      # muss stueckeln.
+      - --auto-truncate=false
 
     # CPU/RAM caps: leave headroom for ollama (2 cores active) + system.
-    # 10 GB memory (2 GB weights + warmup peak, TEI reports ~5 GB steady after warmup).
+    #
+    # The 10G is NOT generous — it is 0.05 GiB of slack. Measured 2026-09-24 (fA-1311):
+    # a fresh container reaches 9.97 GiB anon right after warmup, before serving a single
+    # request; 20 short requests and one oversize input move it by less than 0.03 GiB.
+    # The demand is real, not an allocator filling what it may have: the same start line
+    # under a 6G and a 4G cap is OOM-killed during warmup, while 10G comes up (control).
+    # An earlier note here claimed "~5 GB steady after warmup" — that is what `docker stats`
+    # shows once part of the process has been swapped out, not what it needs.
+    #
+    # The driver is --max-batch-tokens above, and it grows faster than the number:
+    #   2048 -> 2.32 GiB   4096 -> 3.90 GiB   8192 (today) -> 9.95 GiB
+    # Lowering it would halve the footprint, but it changes batching — run
+    # `python3 tests/tei_acceptance.py` against GX-10 first. Embeddings are Tabu ERGEBNIS:
+    # they do not fail, they answer differently.
+    #
+    # 12G — decided by Michael 2026-10-20 (fA-1311): raise the cap, leave --max-batch-tokens
+    # alone. Why the cap is the problem and not merely "99.5% full": measured 2026-10-20, two
+    # days after the container started, anon was 4.86 GiB AND swap 5.29 GiB — the working set
+    # is ~10.1 GiB and the kernel keeps half of it on disk to stay under the cap
+    # (memory.events max = 1426 in those two days, oom_kill 0). The "~4.9 GiB" that
+    # `docker stats` reports is exactly the swapped-out illusion the paragraph above warns of.
+    # A cap is a limit, not a reservation: the host has 30 GiB, so 12G here and 10G on
+    # tei-rerank can only collide if both peak at once — tei-rerank sits at 0.5 GiB.
+    # Takes effect ONLY when the container is recreated (`docker compose up -d tei-embed`),
+    # which is an intervention — not inside the clinical window Mo-Fr 08:00-15:00 Berlin.
+    # Gegenprobe after recreating: memory.swap.current must fall well below 5 GiB and
+    # memory.events max must stop climbing. Control case = one 8103-token input, which took
+    # 33.71 s on 2026-10-12 with half the working set swapped out; if it is not faster, the
+    # swap was not the cost and this change bought nothing.
+    #
+    # 12G — entschieden von Michael am 20.10.2026 (fA-1311): Deckel hoch, max-batch-tokens
+    # bleibt. Wirkt erst beim NEUANLEGEN des Containers, nicht im Klinikfenster.
+    # Offen (fA-1311 Teil 2): ob dieser Endpunkt ueberhaupt benutzt wird. Open WebUI auf
+    # diesem Host embedded lokal mit all-MiniLM-L6-v2, nicht hier; Klaerung mit dem
+    # Flows-Lastmanagement laeuft. Faellt sie negativ aus, kann der Dienst weg statt groesser.
+    #
     # CPU/RAM-Caps: Platz fuer ollama (aktuell 2 Cores) + Rest-System.
+    # Die 10G sind KEIN Puffer, sondern 0,05 GiB Luft — gemessen 24.09.2026, siehe oben.
     deploy:
       resources:
         limits:
           cpus: "4"
-          memory: 10G
+          memory: 12G
 
   tei-rerank:
     logging: *logdefaults
     # CPU-only reranker (bge-reranker-v2-m3). Internal-only — the rerank-adapter service in front of this
     # exposes the GX-10-compatible /v1/rerank shape on host port 8082. TEI raw_scores per-request.
     # CPU-only Reranker — nur intern erreichbar; der rerank-adapter davor spricht das GX-10-Format.
-    image: ghcr.io/huggingface/text-embeddings-inference:cpu-latest
+    # fA-652 (Michael, 11.09.2026): festgenagelt auf den Stand, der HIER LAEUFT —
+    # TEI 1.9.3, sha-f9a0643, gebaut 2026-06-22. Auf den DIGEST, nicht auf einen
+    # Versions-Tag: am 11.09. gemessen trugen `cpu-latest` (e65aa131) UND
+    # `cpu-1.9.3` (c26a2262) bereits andere Bits als das laufende Abbild. Ein
+    # blosses Neuanlegen haette die Embedding-Engine also still ausgetauscht —
+    # und Embeddings sind Ergebnis (Tabu ERGEBNIS): das scheitert nicht, es
+    # liefert andere Zahlen. Ein Wechsel gehoert gemessen, nicht mitgenommen:
+    # vorher/nachher `python3 tests/tei_acceptance.py` gegen GX-10.
+    image: ghcr.io/huggingface/text-embeddings-inference@sha256:7f8cbd5fbf27d1ad82450b68ec37e542bbfb0d03e6dc79d6d00242022f2fc4c7
     container_name: tei-rerank
     restart: unless-stopped
     networks: [openllm-net]
@@ -183,6 +335,68 @@ services:
       PORT: "80"
 
     command: ["python3", "/app/adapter.py"]
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 256M
+
+  ollama-logproxy:
+    logging: *logdefaults
+    # fA-338 ②: schreibt mit, WELCHER Agent wie viel Maschinenzeit kostet.
+    # Ollama loggt keine Header — gemessen mit eigenem Header, User-Agent und dem
+    # OpenAI-user-Feld gleichzeitig, null Treffer im gesamten Server-Log. Aus den
+    # Server-Logs ist "welcher Agent kostet wie viel" deshalb nicht ableitbar.
+    #
+    # ADDITIV, und das ist der ganze Punkt: der klinische Pfad spricht weiter
+    # direkt 11434 und merkt von diesem Container nichts. Nur wer zugeordnet
+    # werden will, spricht 11435 und schickt X-Agent: agent:<agent_id>:<task>.
+    # Faellt der Proxy aus, faellt nur die Buchhaltung aus, nicht die Inferenz.
+    #
+    # Gleiches Muster wie rerank-adapter: python:slim + stdlib, kein eigener Build.
+    image: python:3.12-slim
+    container_name: ollama-logproxy
+    restart: unless-stopped
+    networks: [openllm-net]
+    depends_on:
+      - ollama
+
+    # fA-850: wie 11434, also am LAN. Das war am 13.09.2026 zwei Stunden lang
+    # anders — der Port hing kurz nur am Tailnet — und Michael hat es am selben
+    # Abend zurueckgenommen. Die Begruendung gehoert hierher, damit niemand die
+    # Runde ein zweites Mal dreht:
+    #
+    # Der Proxy reicht nach 11434 durch, und 11434 steht im LAN offen und traegt
+    # dort Last (ti-10, CT117). Wer im Praxisnetz Ollama benutzen will, nimmt
+    # also ohnehin 11434. 11435 zu schliessen verhindert KEINE Faehigkeit; es
+    # sieht nur nach Sicherheitsgewinn aus. Entweder gilt das LAN als
+    # vertrauenswuerdig — dann darf auch dieser Port dort stehen —, oder es gilt
+    # das nicht, dann ist 11434 der Vorgang und nicht dieser hier. Michaels
+    # Entscheid: das LAN gilt als vertrauenswuerdig.
+    #
+    # Das Monitoring-Dashboard (3002) bleibt trotzdem drausssen, und das ist kein
+    # Widerspruch: es gibt DATEN preis (Modellnamen, Client-Adressen, Zeitverlauf),
+    # keine Faehigkeit. Die Trennlinie ist Mitlesen, nicht Zugriff.
+    ports:
+      - "${BIND_IP}:11435:80"
+
+    volumes:
+      - ./ollama-logproxy:/app:ro
+      # Schreibend: der Proxy fuehrt eine EIGENE Tabelle (proxy_requests) in der
+      # Monitoring-DB. Der bestehende Collector schreibt daneben unveraendert
+      # weiter, ein Rueckbau ist ein DROP TABLE. DB und Sammler gehoeren root,
+      # der Container laeuft als root — die WAL-Dateien bleiben damit lesbar
+      # fuer beide Seiten.
+      - ${DATA_ROOT}/monitoring:/monitoring
+
+    environment:
+      OLLAMA_URL: "http://ollama:11434"
+      DB_PATH: "/monitoring/monitor.db"
+      AGENT_HEADER: "X-Agent"
+      PORT: "80"
+
+    command: ["python3", "/app/proxy.py"]
 
     deploy:
       resources:

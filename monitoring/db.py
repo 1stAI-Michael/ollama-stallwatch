@@ -30,6 +30,11 @@ def load_config():
     cfg["db_path"] = resolve(cfg["db_path"])
     cfg["stalls_dir"] = resolve(cfg["stalls_dir"])
     cfg["ollama"]["compose_file"] = str(resolve(cfg["ollama"]["compose_file"]))
+    # fA-2503: optional. Fehlt der Schluessel, loest der Log-Parser Modell-Blobs
+    # nicht auf und schreibt in diesen Faellen NULL — andere Hosts der Flotte
+    # verhalten sich dadurch genau wie vorher.
+    if cfg["ollama"].get("models_dir"):
+        cfg["ollama"]["models_dir"] = str(resolve(cfg["ollama"]["models_dir"]))
     return cfg
 
 
@@ -172,6 +177,14 @@ def init_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_maint_ts ON maintenance_log(job, ts)")
 
     # Migration: add columns introduced after initial deploy
+    gpu_cols = {r[1] for r in conn.execute("PRAGMA table_info(gpu_metrics)").fetchall()}
+    if "mem_quelle" not in gpu_cols:
+        # Woher vram_used_mib/vram_total_mib in DIESER Zeile stammen:
+        # "query-gpu" (eigener Grafikspeicher) oder "compute-apps-summe+MemTotal"
+        # (Unified Memory, kein eigener VRAM — die Spaltennamen luegen dort).
+        # Uebernommen von GX-10-Ops, fA-1922/fA-1923: ein Umdeuten ist still,
+        # ein Umdeuten mit Herkunft in der Zeile ist es nicht mehr.
+        conn.execute("ALTER TABLE gpu_metrics ADD COLUMN mem_quelle TEXT")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(stall_events)").fetchall()}
     if "confidence" not in cols:
         conn.execute("ALTER TABLE stall_events ADD COLUMN confidence TEXT")

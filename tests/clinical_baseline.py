@@ -44,9 +44,43 @@ import time
 import urllib.request
 
 OLLAMA = os.environ.get("OLLAMA_BASE", "http://127.0.0.1:11434")
-MODELL = os.environ.get("BASELINE_MODEL", "alibayram/medgemma:27b")
-REFERENZ = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "clinical_baseline_results.json")
+
+# Das klinische Modell. Fuer dieses Modell heisst die Referenzdatei unveraendert
+# `clinical_baseline_results.json` — jeder bestehende Aufruf trifft genau dieselbe Datei
+# wie vorher.
+VORGABE_MODELL = "alibayram/medgemma:27b"
+MODELL = os.environ.get("BASELINE_MODEL", VORGABE_MODELL)
+
+
+def _dateiname(modell: str) -> str:
+    """Je Modell eine eigene Referenzdatei.
+
+    fA-1579, Michael 03.11.2026 (Auswahl im Terminal) auf die Frage, ob `wir testen mit
+    den Aerzten alles` auch gemma3:27b, qwen3.5:27b und qwen3.6:35b-a3b umfasst: `Ja, die
+    drei gehoeren dazu`. Sie haben denselben Motorwechsel mitgemacht wie medgemma
+    (0.19.0 fuhr sie ueber ollamas eigene Go-Engine), tragen aber mehr Verkehr —
+    qwen3.6 hatte in zwei Wochen 486 Rufe gegen 409 bei medgemma.
+
+    WARUM DAS EINE REPARATUR IST UND NICHT NUR EINE ERWEITERUNG: `BASELINE_MODEL` gab es
+    vorher schon, der Referenz-PFAD war aber fest. Wer das Modell umstellte und
+    `--anlegen` fuhr, hat die KLINISCHE Referenz mit den Antworten eines anderen Modells
+    ueberschrieben — ohne Fehler, ohne Warnung. `--vergleichen` haette den Modellnamen
+    danach zwar gemeldet, die alte Referenz war aber schon weg.
+    """
+    if modell == VORGABE_MODELL:
+        return "clinical_baseline_results.json"
+    kurz = modell.replace("/", "-").replace(":", "-")
+    return f"clinical_baseline_results_{kurz}.json"
+
+
+REFERENZ = os.environ.get("BASELINE_REFERENZ") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), _dateiname(MODELL))
+
+# Riegel gegen genau den Unfall, den `_dateiname` beschreibt: ein fremdes Modell darf die
+# klinische Referenzdatei nicht anfassen, auch nicht ueber BASELINE_REFERENZ.
+if MODELL != VORGABE_MODELL and os.path.basename(REFERENZ) == "clinical_baseline_results.json":
+    sys.exit(f"ABBRUCH: {MODELL} darf nicht in die klinische Referenz "
+             f"clinical_baseline_results.json schreiben.")
 
 # Feste Parameter. Jede Änderung hier entwertet die Referenz — dann neu anlegen.
 OPTIONEN = {"temperature": 0.0, "seed": 42, "num_predict": 200, "top_k": 1, "top_p": 1.0}
@@ -111,6 +145,37 @@ def warmlauf() -> None:
     print(f" {time.time() - t0:.1f}s")
 
 
+def stabilisieren() -> None:
+    """Ein Durchgang unbewertet, damit der Slot-Zustand VOR der Messung festliegt.
+
+    Michael, 20.10.2026, nach dem Umstieg auf ollama 0.40.6: dort haengt
+    `terminologie-1` vom Slot-Zustand ab — warm war `--vergleichen` dreimal 12/12,
+    nach einem Neuanlegen des Behaelters meldete derselbe Eintrag 353 -> 310 Zeichen,
+    und zwar in drei von drei Laeufen zeichengleich. Also zwei feste Zustaende, kein
+    Rauschen. Auf 0.19.0 trat das nicht auf.
+
+    Der Rauschboden zeigt den Ausweg: ab dem ZWEITEN Durchgang ist der Satz identisch
+    (Durchgaenge 2-5 deckungsgleich). Ein unbewerteter Durchgang vorweg laesst warmen
+    und kalten Fall im gleichen Zustand starten.
+
+    Prompts, Reihenfolge, Modell und Sampling-Optionen sind UNVERAENDERT. Festgelegt
+    wird nur der Zustand davor. Eine mit dieser Fassung angelegte Referenz gilt
+    deshalb auch nur fuer diese Fassung — nach der Umstellung neu anlegen.
+
+    KONTROLLFALL (fA-648): PROBE_OHNE_STABILISIERUNG=1 schaltet den Durchgang ab.
+    Dann MUSS `--vergleichen` nach einem Neuanlegen des Behaelters bei
+    `terminologie-1` rot werden. Bleibt es gruen, prueft die Stabilisierung nichts.
+    """
+    if os.environ.get("PROBE_OHNE_STABILISIERUNG") == "1":
+        print("  [KONTROLLFALL] Stabilisierungsdurchgang abgeschaltet")
+        return
+    print("  stabilisieren (ein Durchgang unbewertet) …", end="", flush=True)
+    t0 = time.time()
+    for _, prompt in PROMPTS:
+        chat(prompt)
+    print(f" {time.time() - t0:.1f}s")
+
+
 # ---------------------------------------------------------------- Rauschboden
 def rauschboden(n: int) -> int:
     """Liefert der SATZ bei Wiederholung dieselben Antworten?
@@ -122,6 +187,7 @@ def rauschboden(n: int) -> int:
     spaetere Abweichung nichts."""
     print(f"### Rauschboden — Satz {n}x in fester Reihenfolge, {MODELL}\n")
     warmlauf()
+    stabilisieren()
     durchgaenge: list[list[str]] = []
     for i in range(n):
         hashes = []
@@ -145,10 +211,12 @@ def rauschboden(n: int) -> int:
 
 # -------------------------------------------------------------------- Anlegen
 def anlegen() -> int:
-    print(f"### Referenz-Satz anlegen — {len(PROMPTS)} Prompts, {MODELL}\n")
+    print(f"### Referenz-Satz anlegen — {len(PROMPTS)} Prompts, {MODELL}")
+    print(f"    Referenz: {REFERENZ}\n")
     umf = umgebung()
     print(f"  Modell-Digest: {umf.get('digest', '?')[:20]}…  Ollama {umf.get('ollama_version', '?')}")
     warmlauf()
+    stabilisieren()
     eintraege = []
     for name, prompt in PROMPTS:
         t, w, d = chat(prompt)
@@ -170,7 +238,8 @@ def vergleichen() -> int:
         print(f"Referenz fehlt: {REFERENZ} — erst --anlegen", file=sys.stderr)
         return 2
     alt = json.load(open(REFERENZ, encoding="utf-8"))
-    print(f"### Vergleich gegen Referenz vom {alt['erstellt']}\n")
+    print(f"### Vergleich gegen Referenz vom {alt['erstellt']}")
+    print(f"    Modell {MODELL}, Referenz {os.path.basename(REFERENZ)}\n")
 
     # Zuerst die Umgebung: ein anderer Digest erklaert jede Abweichung sofort.
     neu_umf, alt_umf = umgebung(), alt["umgebung"]
@@ -182,6 +251,7 @@ def vergleichen() -> int:
         print("  [UMGEBUNG] Sampling-Optionen weichen ab — Vergleich nicht aussagekraeftig")
 
     warmlauf()
+    stabilisieren()
     abweichungen = []
     for e in alt["eintraege"]:
         t, w, _ = chat(e["prompt"])

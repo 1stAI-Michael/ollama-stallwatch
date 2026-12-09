@@ -4,13 +4,117 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a Docker-based deployment of **Open WebUI** (v0.6.43) with **Ollama** (v0.19.0) as a local LLM inference backend, plus a CPU-based embedding/reranking fallback. The setup is designed for a multi-GPU NVIDIA host with GPU passthrough.
+This is a Docker-based deployment of **Open WebUI** (v0.6.43) with **Ollama** (v0.40.6) as a local LLM inference backend, plus a CPU-based reranking fallback. The setup is designed for a multi-GPU NVIDIA host with GPU passthrough.
+
+**Ollama moved from 0.19.0 to 0.40.6 on 2026-10-20** on Michael's release (fA-1579). This was not a
+version bump but an **engine change**: 0.19.0 ran `gemma3` (medgemma), `qwen35`, `qwen35moe` and
+`nomic-bert` on ollama's *own* Go engine, and from 0.30.0 that engine is gone — everything goes
+through llama-server. 5 of 12 clinical answers changed as a result, and **no parameter brings the
+old ones back**. The clinical reference set was re-created under 0.40.6; the rollback path and the
+per-architecture reasons are written out above the `image:` line in `docker-compose.yml`.
+Beware on the way back: `gpt-oss:20b` cannot be read by 0.40.x at all.
 
 - **Open WebUI**: Full-stack AI chat/RAG web application (Python/FastAPI backend + TypeScript/SvelteKit frontend)
 - **Ollama**: Local LLM inference engine with NVIDIA CUDA support
-- **tei-embed / tei-rerank**: Text Embeddings Inference on CPU (`bge-m3`, `bge-reranker-v2-m3`) — failover for GX-10
+- **tei-rerank**: Text Embeddings Inference on CPU (`bge-reranker-v2-m3`) — failover for GX-10
+- **tei-embed**: same image, `bge-m3` — **switched off 2026-10-20** (fA-1311/fA-1575: 0 requests in
+  30 days, endpoint disabled since 2026-10-13). Kept behind a compose profile, not deleted:
+  `docker compose --profile aus up -d tei-embed` brings it back. Port 8001 answers nothing today.
 - **rerank-adapter**: Translates OpenAI `/v1/rerank` to TEI `/rerank` so the coordinator sees one format
 - **Networking**: All containers communicate over a custom Docker bridge network (`openllm-net`)
+
+## Who listens where
+
+Read this first when something is "suddenly unreachable". **Exactly one** service deliberately
+does not answer on the practice LAN: the monitoring dashboard. From a LAN host other than
+`192.168.7.30` a dead `:3002` is intended behaviour, not a fault. Measured 2026-09-13, re-measured
+2026-11-25; re-measure with `sudo ss -tlnp` rather than trusting this table.
+
+| Port | Service | Bound to | LAN? | Set in |
+|---|---|---|---|---|
+| 11434 | ollama | `0.0.0.0` | yes | `BIND_IP` in `.env` |
+| 11435 | ollama-logproxy | `0.0.0.0` | yes | `BIND_IP` in `.env` |
+| 3002 | monitoring dashboard/API | tailnet **and** `192.168.7.130` | only from `.30`, only 2 paths | `[api] host` / `lan_*` in `monitoring/config.toml` |
+| 3000 | openwebui | `0.0.0.0` | yes | `BIND_IP` + `OPENWEBUI_PORT` in `.env` |
+| 8001 | tei-embed | — | **off since 2026-10-20** | `profiles: ["aus"]` in `docker-compose.yml` |
+| 8082 | rerank-adapter | `0.0.0.0` | yes | `BIND_IP` in `.env` |
+| — | tei-rerank | container network only | no | reached through rerank-adapter |
+
+**Where the line runs** (fA-850, Michael 2026-09-13) — the practice LAN counts as trusted, so
+services are not hidden from it merely for looking exposed. What is kept off it is **disclosure,
+not capability**:
+
+- `:3002` publishes data that exists nowhere else on the network — model names, client
+  addresses, a timeline — with no authentication. Closing it removes real read access, and
+  nothing in the LAN ever consumed it.
+- `:11435` was briefly moved off the LAN on the same day and moved back. It only proxies to
+  `:11434`, which stays open and carries LAN load (ti-10, CT117). Closing the proxy prevented
+  no capability whatsoever; it only looked like a security gain. Either the LAN is trusted —
+  then this port may sit there too — or it is not, and then `:11434` is the piece of work,
+  not this one.
+
+Applying that rule to something new: ask whether it lets someone **read** something the network
+does not otherwise expose. If yes, keep it on the tailnet. If it only re-exposes what `:11434`
+already offers, leave it with the others and do not pretend otherwise.
+
+**The rule applied, 2026-11-25 (fA-2224, Michael's release):** the OCR worker moving from TI-10
+to CT130 (`192.168.7.30`) reads the monitor to decide whether to abort a call and how to classify
+an error — without it, that stack writes different DB rows (it does not fail, it answers
+differently). CT130 has no tailnet and is not to get one. Resolved in fA-850's own terms — what is
+kept off the LAN is **disclosure, not capability** — so `:3002` now has a **second listener**:
+
+| | `100.121.5.76:3002` (tailnet) | `192.168.7.130:3002` (LAN) |
+|---|---|---|
+| sources | any | **only** `192.168.7.30` |
+| paths | everything | **only** `/api/gpu/live`, `/api/stalls` |
+
+The dashboard HTML, `/api/requests` (client addresses, models, a timeline), `/api/system` and the
+stack dumps stay tailnet-only. Residual disclosure, knowingly accepted: `/api/stalls` carries
+`client_ip` and `model`.
+
+Three decisions worth keeping:
+
+- **Not `0.0.0.0`.** `ThreadingHTTPServer` binds exactly one address, so the second address is a
+  second server in the same process — and `0.0.0.0` would have hung the port on the Docker
+  bridges too.
+- **Not a firewall rule.** This host has **no** filter rules of its own (`ufw inactive`, `INPUT
+  policy ACCEPT`, only the `ts-input` and `DOCKER` chains). A first `nft` rule would have needed
+  its own persistence machinery. The limit rides with the service, is configured in
+  `config.toml`, and is in git.
+- **The source check sits in `verify_request`,** before the handler: a non-allowed address gets
+  the connection closed with no request line read. The path check is an **exact** match, so
+  `/api/stalls` does not also open `/api/stalls/<id>/stack`.
+- **An empty allowlist does not mean "all".** With `lan_host` set but `lan_allow` or `lan_routes`
+  empty, the second listener does not start and says why. Without `lan_host` the service behaves
+  exactly as before, so other hosts of the fleet are unaffected.
+
+Prove it with `python3 tests/probe_lan_lauscher.py` (16 checks, no inference, does not touch the
+running service). Control switch: `PROBE_OHNE_BEGRENZUNG=1` runs the same cases against a plain
+`ThreadingHTTPServer`, and then the six cases named in the probe's header **must** go red —
+measured 2026-11-25: without the path list, `/api/stalls/1/stack` and `HEAD /serve.py` answer
+**200**, which is what the list is load-bearing for.
+
+**Symptom → cause:**
+
+- *`192.168.7.130:3002` closes the connection without an answer* — intended, and it is the
+  **source** being rejected, not the port being shut: only `192.168.7.30` is allowed. Note the
+  difference from before — *connection refused* now means the listener is **not running**, while
+  a closed connection means it is running and rejected you. From ti-30 itself, and from the
+  containers, you get rejected too; that is the control case.
+- *`192.168.7.30` gets 404 on `/`, `/api/requests` or a stack dump* — intended, exact path list.
+  Only `/api/gpu/live` and `/api/stalls` are carried there; use the tailnet address for the rest.
+- *`127.0.0.1:3002` refused* — also intended: each `ThreadingHTTPServer` binds exactly **one**
+  address, and the two bound addresses are the tailnet and the LAN one. `tests/stack_check.py`
+  follows `[api] host` instead of assuming localhost, so the check does not report a healthy
+  service as dead.
+
+**To undo** (one line, no rebuild):
+
+```bash
+# dashboard back onto the LAN: monitoring/config.toml -> [api] host = "0.0.0.0"
+# LAN listener off again: delete lan_host/lan_allow/lan_routes from [api]
+sudo systemctl restart ollama-dashboard
+```
 
 ## Common Commands
 
@@ -56,6 +160,61 @@ length.** Those change answers without failing, so nothing else catches them. Th
 part of the reference: the model is deterministic, but the answer depends on the slot's prefix
 cache — the same prompt repeated back-to-back reproducibly yields a *different* answer than the
 same prompt asked once. Do not re-run single entries in isolation.
+
+Since `9040b8b` the script runs **one unscored pass first** (`stabilisieren()`), so the slot state
+is fixed before measuring and a cold container no longer differs from a warm one. That costs
+100–110 s per check run. `PROBE_OHNE_STABILISIERUNG=1` switches it off, and then a cold
+`--vergleichen` **must** go red on `terminologie-1` — that is the control case. A red result there
+is a real finding again; the earlier note "a red after a restart is known and harmless" no longer
+applies.
+
+**And it only holds in an undisturbed window.** The unscored pass fixes the slot state, but a
+*different* model called in between evicts this one, the slot starts over, and what then gets
+measured is the **un**stabilized branch — reported as exactly the entry the control case
+produces. Measured 2026-12-08 (fA-2701): 18 production calls on `qwen3.6:35b-a3b-q4_K_M` fell
+into a medgemma check run, `stabilisieren()` took **510 s** instead of the usual 99 s, and
+`terminologie-1` came back red — on an engine against which the same set had been 12/12 green
+three hours earlier. The practice paid too: those 18 calls took 30–90 s instead of 1.4 s, and the
+red regression smoke they caused halted a rollout (fA-2705). So: compare when no other large
+model is being called, and afterwards ask the monitoring DB whether a call from the
+production caller fell into the measurement window (the probe script names its address; this file
+deliberately does not, because this repo leaves the house) — **a disturbed run does not count, green or
+red**. The quiet window on this host is **00–04 UTC** (zero requests in 14 days, measured
+2026-12-08); a gap during practice hours is not one (on 2026-12-08 at 13:05 the production side
+was quiet for 15 min only because a rollout was halted).
+
+**Counter-test, 2026-12-08 21:13–21:17 UTC in the quiet window** (fA-2701): same model, same
+engine, same reference, nothing else called — **12/12 identical**, and `stabilisieren()` took
+**102.5 s**, back in line with the 99 s of an undisturbed run. Zero production calls fell into the
+window; that was checked against the monitoring DB *after* the run, and the result would have been
+discarded either way had one been there. So the red entry was the disturbance, and a real finding
+on 0.40.6 is ruled out.
+
+What is still not *observed* is the eviction itself on the slot: it is established by exclusion
+plus the pre-run time (102.5 s undisturbed against 510 s disturbed), because `ollama ps` shows the
+state now, not the history. A run with 12 production calls in its window was green, so the
+distinguishing factor is "a large model in rotation", not "load".
+
+**One reference per model.** `BASELINE_MODEL=<tag>` runs the same 12 prompts against another model
+and writes/reads `clinical_baseline_results_<tag>.json`; without the variable everything behaves
+exactly as before and uses `clinical_baseline_results.json`. The per-model filename is a **fix**,
+not a feature: the variable existed before while the reference path was fixed, so switching the
+model and running `--anlegen` silently overwrote the clinical reference. A foreign model can no
+longer write that file — it aborts, even via `BASELINE_REFERENZ`.
+
+Four **runnable** reference sets exist, all created under 0.40.6 and each carrying its model
+digest; a fifth is dormant:
+
+| Model | why it has one |
+|---|---|
+| `alibayram/medgemma:27b` | the clinical model (2026-10-20) |
+| `gemma3:27b`, `qwen3.5:27b`, `qwen3.6:35b-a3b-q4_K_M` | same engine change as medgemma, and more traffic — Michael 2026-11-03: "Ja, die drei gehören dazu" (fA-1579) |
+| `gemma2:2b` | **dormant since 2026-12-08**: the model was deleted on Michael's word (fA-2707 — not called once in 30 days outside tests). Its reference file stays in place on purpose, but the set cannot be run. What is gone with it is the cheap 2-minute pre-check of an engine change — the next one costs a full pass against the three big sets. Re-pulling the tag does not silently restore it: whether the digest is the same is unverified, and a reference only holds for the digest it names |
+
+Only `gemma3:27b` and medgemma actually depend on the slot state — for `qwen3.5` and `qwen3.6` the
+stabilizing control case stays **green**, because cold and warm answers are identical there anyway.
+Their references are therefore backed by a different control: one signature bent in a copy of the
+reference must make `--vergleichen` report exactly that entry.
 
 ### Inside the Open WebUI Container
 
@@ -165,13 +324,93 @@ throughput to a single stream — identical throughput plus one request waiting 
 one slot. Related: the two models do not fit in VRAM together (31.4 + 16 GB > 40 GB usable), so
 loading one evicts the other; a cold load costs ~92 s.
 
-**Context limit: Ollama truncates silently.** Prompts beyond `OLLAMA_CONTEXT_LENGTH` do not
-produce an error — the server drops the front of the prompt, answers HTTP 200, and bills exactly
-131072 prompt tokens. Measured 2026-08-07 across 110%/150%/300% of the slot size, 9 of 9 runs
-(eval-gate P6, protocol in `Claude-Austausch/01_Agenten-Studio/eval-gate/messungen/`). Any client
-that needs a hard failure must check the context itself — including tool schemas, which the
-token count does not cover. The same applies one level down: both TEI containers run with
-`--auto-truncate`. Telltale sign in the monitoring DB: `prompt_tokens` stuck at exactly the slot size.
+**`mistral-nemo:12b` does not load at the server default at all** (fA-1834, measured
+2026-10-20, pre-existing on 0.19.0): a call without its own `num_ctx` dies with *"model
+requires more system memory (45.1 GiB) than is available (35.0 GiB)"* while 21.1 GiB sat free
+on the GPU — `131072 × 2 slots` as a sum. With `num_ctx=8192` it loads instantly. All 58 real
+calls in two weeks were HTTP 200, so the callers set their own context; it only bites whoever
+omits it. Dropping the page cache does **not** help (measured: 28 GiB free, still fails) —
+ollama counting available RAM as `MemFree + SwapFree` is real but is not the cause here.
+
+**Context limit: Ollama truncates silently — to HALF the context, not to the context.**
+Prompts beyond the context produce no error: the server throws away the front of the prompt,
+answers HTTP 200, and keeps roughly `n_keep + (num_ctx − n_keep)/2` tokens. Re-measured
+2026-11-04 on 0.40.6 (fA-1859), with `num_ctx` sent per request:
+
+| `num_ctx` sent | true input | `prompt_eval_count` | ratio |
+|---|---|---|---|
+| 2048 | 4635 | 1027 | 0.501 |
+| 4096 | 4635 | 2051 | 0.501 |
+| 8192 | 4635 | 4635 | fits, so nothing is cut |
+
+Same ratio for `gemma2:2b` and `phi3:3.8b`, so it is the server (one `llama-server` for every
+model since 0.40.6), not the model.
+
+**It is an edge, not a ceiling** (corrected by TI-NAS-07-QS3 on 2026-11-04 from this very
+table — the 8192 row proves it: 4635 tokens are *above* half of 8192 and were not cut):
+
+    input ≤ num_ctx    arrives unchanged
+    input > num_ctx    cut to n_keep + (num_ctx − n_keep)/2 — so you lose everything above
+                       roughly HALF, not just the overhang
+
+For `num_ctx=131072` that means 100k tokens arrive whole, while 140k tokens arrive as ≈ 65538:
+74k lost, not 9k. The failure is harmless below the edge and brutal just above it. Do not read
+this as "truncation starts at 65k".
+
+The earlier note here — "bills exactly 131072 prompt tokens", measured 2026-08-07 on 0.19.0
+(eval-gate P6) — no longer describes what happens either.
+
+**There is no usable marker.** `prompt_eval_count` only helps a caller who knows the true token
+count, and there is no tokenizer endpoint (`/api/tokenize` → 404 on 0.40.6). In the DEBUG log
+the line `slot … new prompt, n_ctx_slot = 2048, n_keep = 4, task.n_tokens = 1027` carries the
+*truncated* count, and `slot release: … truncated = 0` reads **0 even for a truncated
+request** — a field with the right name that stays 0 when it happened.
+
+**What does work: `truncate: false` in the request body** turns the silent cut into
+`HTTP 400 {"error":"request (4635 tokens) exceeds the available context size (2048 tokens), try
+increasing it"}`. The same request below the limit still answers 200, so the switch does not
+simply always reject. The error names the **true** token count regardless of `num_ctx`, which
+makes `num_ctx: 8, num_predict: 1, truncate: false` an exact tokenizer — per model, since the
+same text is 4635 tokens for `gemma2:2b` and 6515 for `phi3:3.8b`.
+
+**On the output side it is a silent context shift, not an abort.** Input 1198 tokens plus
+`num_predict: 2000` at `num_ctx: 2048` returns HTTP 200 with `eval_count: 2000` — 1150 tokens
+over the limit — and the log says `slot context shift, n_keep = 5, n_left = 2042,
+n_discard = 1021`. The `done_reason: 'length'` comes from `num_predict`, not from the context,
+so it is no marker either.
+
+**Thinking is the default, and `think` leaves a measurable marker** (fA-2500/fA-2502,
+measured 2026-11-30). `qwen3.5:27b` reports the capability `thinking` (RENDERER/PARSER
+`qwen3.5`). Omitting the `think` key behaves **exactly like `think: true`** — measured on
+the same question: without the key the reply carries a `thinking` field of 2,099 characters,
+burns the whole `num_predict: 600` (`done_reason: length`) and leaves 149 characters of
+answer; with `think: false` the same question is finished after 126 tokens
+(`done_reason: stop`, 540 characters). So a `num_predict` cap **without** `think: false`
+turns a loud timeout into a silent empty field with HTTP 200.
+
+The marker, for reading a past request after the fact: `think: false` makes ollama's
+qwen3.5 renderer insert an empty thinking block, which costs a **constant +11 characters
+and +2 tokens** in the prompt the server builds — independent of message length (measured
+three times, 88→99 and 149→160 characters). That is how the 11:06 incident was decided
+retroactively: its `prompt_len` of 28,826 / 9,472 tokens matched the `think: false` form of
+the identical body (28,815 / 9,470 without the key), cross-read from both ends.
+
+**Why a marker was needed at all: the DEBUG log carries no request body.** Per request
+ollama logs only `msg="llama-server completion request" media=0 prompt_len=N` — no
+`options`, no `think`, no `keep_alive`. The lines that do mention thinking
+(`init: chat template, thinking = 0`, `template selection … chat_template="[tools thinking
+…]"`) fall at **load** time and only say what the model can do. Anything about a single
+call's parameters has to be inferred from the prompt length, or it is unmeasured — say so
+rather than guessing.
+
+Related, from the same incident: a 300 s wall clock on the caller's side allows roughly
+`(300 − prompt_seconds) × 43` ≈ **12,700** tokens for `qwen3.5:27b` on this host (43.1 t/s,
+stable over five minutes). A `num_predict` budget above that can never bind — the clock
+always wins, and the two limits do not know about each other. The 11:06 run produced 12,580
+tokens and was still going.
+
+One level down the same applies: both TEI containers run with `--auto-truncate`. Telltale sign
+in the monitoring DB: `prompt_tokens` stuck at exactly half the slot size.
 
 ## Monitoring
 
@@ -188,7 +427,10 @@ http://<server-ip>:3002/?h=720   # letzte 30 Tage
 ```
 
 Charts: GPU VRAM, GPU utilization %, temperature/power, requests/hour, model distribution, prompt tokens vs duration.
-Bind reach is controlled by `BIND_IP` in `.env` (LAN by default; route via your VPN of choice if you need remote access).
+**Reachable over Tailscale only** — `<server-ip>` above means the tailnet address, not the LAN
+one. The LAN listener added in fA-2224 carries neither the dashboard nor these query parameters:
+it answers `/api/gpu/live` and `/api/stalls`, and only for `192.168.7.30`. The bind comes from `[api] host` in `monitoring/config.toml`, not from `BIND_IP`. See
+"Who listens where" below before concluding the dashboard is down.
 
 ### CLI Reports
 
@@ -241,7 +483,58 @@ Stall mode (orthogonal to confidence):
 
 - **GPU Logger**: Pollt `nvidia-smi` alle 10s, schreibt nur bei Wertaenderung (Delta-Logging)
 - **Log Parser**: Folgt `docker compose logs ollama`, extrahiert Modell, Prompt-Tokens, Dauer, Client-IP. Erkennt sowohl offizielle Modelle (`library/`) als auch Community-Modelle (z.B. `alibayram/medgemma`).
+
+  **Woher der Modellname kommt — und warum er vor dem 30.11.2026 teils falsch ist**
+  (fA-2503). Die GIN-Zeile einer Anfrage nennt kein Modell; der Name wird aus den
+  Scheduler-Zeilen davor erschlossen. Bis 30.11.2026 war die einzige Quelle
+  `runner.name=registry.ollama.ai/…`. 0.40.6 schreibt dieselben Meldungen aber in
+  44 von 192 Fällen **ohne** dieses Feld — dann stand nur `runner.model=<Blob>` da,
+  und der Parser liess den Namen des **vorigen** Runners stehen. Die Spalte trug
+  also nicht NULL, sondern einen falschen Namen (gemessen: die Zeile 11:06:37 des
+  30.11. trug `gemma3:27b`, gelaufen ist `qwen3.5:27b`; ein phi3-Fehlschlag stand
+  als `gemma2:2b`). Seit `tests/probe_logparser_modell.py` gilt:
+
+  - Primärquelle sind die **Pro-Anfrage**-Zeilen `loading first model` und
+    `evaluating already loaded` — 138 Stück gegen 139 Inferenz-GIN-Zeilen im
+    Protokollauszug, und sie tragen den Blob auch bei `Load failed`.
+  - Der Blob wird über den Manifest-Baum aufgelöst: `[ollama] models_dir` in
+    `monitoring/config.toml`. Fehlt der Schlüssel, bleibt alles wie vorher — andere
+    Hosts der Flotte sind unberührt.
+  - **Nicht bestimmbar heisst NULL, nicht „wie vorher".** Ein geratener Name wäre
+    eine zweite Wahrheit; eine Lücke ist eine fehlende Messung.
+  - Grenze, die bleibt: zwei gleichzeitige Anfragen auf **verschiedene** Modelle
+    sind aus dem Protokoll nicht trennbar — die GIN-Zeile nennt kein Modell.
+  - **Alte Zeilen werden nicht korrigiert.** Der Blob steht in der DB nicht drin, die
+    Information ist weg. Wer `ollama_requests` vor dem 30.11.2026 17:12 UTC nach
+    Modell auswertet, rechnet auf teils falschen Etiketten; Dauer, Status, Zeit und
+    Prompt-Tokens sind unberührt.
+
+  Kontrollfall: `PROBE_OHNE_BLOB_AUFLOESUNG=1 python3 tests/probe_logparser_modell.py`
+  schaltet die Auflösung ab, und dann **müssen** die 9 im Kopf der Probe genannten
+  Fälle rot werden (gemessen 30.11.2026). Genau dieser Schalter hat einen stumpfen
+  Testfall der Probe selbst aufgedeckt: Fall 11 war zunächst auch ohne Auflösung
+  grün, weil Vorgänger-Name und erwartetes Modell dasselbe waren.
 - **Process Logger**: liest `/proc/<host_pid>/{stat,status}` fuer ollama serve + runner alle 10s; berechnet CPU% als Delta ueber Intervall. Heartbeat-Write alle 60s auch ohne Delta. Negative CPU% (PID-reuse) werden auf 0 geclampt.
+
+  **Die Rolle `runner` fehlte vom 05.11. bis zum 30.11.2026** (fA-2505): `system_metrics`
+  trug nur noch `serve`, während die GPU mit 100 % rechnete — der Chart war voll, nichts
+  wurde rot. Zwei unabhängige Gründe, beide behoben: es wurden nur die Kinder des
+  **Haupt-Threads** gelesen (`/proc/<serve>/task/<serve>/children`), während Go den
+  Unterprozess von einem beliebigen Thread aus startet (gemessen: task 2621, nicht 1960);
+  und der `comm`-Filter verlangte `ollama`, während der Runner seit 0.40.6
+  **`llama-server`** heißt. Gegenmessung 30.11.2026: alte Logik `[]`, neue Logik
+  `[(21104, 'llama-server')]`. Die Auswahl steckt jetzt an genau **einer** Stelle
+  (`get_runner_pids`), damit nicht zwei Filter auseinanderlaufen.
+
+  Kontrollfall: `PROBE_OHNE_THREAD_SUCHE=1 python3 tests/probe_runner_pids.py` stellt die
+  alte Suche her, und dann **müssen** die Fälle 2 und 5 rot werden. Der `comm`-Teil ist
+  damit **nicht** gegengeprüft — er steckt in derselben Fassung; Fall 3 und 4 belegen ihn,
+  der Schalter dreht ihn nicht um. Steht so im Kopf der Probe, damit niemand aus einem
+  grünen Kontrollfall mehr schliesst als er trägt.
+
+  Rückwirkend ist nichts zu heilen: die Zeilen aus diesen 25 Tagen fehlen. Wer
+  `system_metrics` in dem Zeitraum nach der Last des Rechenprozesses auswertet, sieht nur
+  `ollama serve` — den Verwalter, nicht den Rechner.
 - **Stall Detector**: alle 5s; drei parallele Kriterien (strict/loose/ghost) — siehe REST-API-Section oben. Bei Open: gleichzeitig `mode` (A/B basierend auf MAX(util) der letzten 60s) und `client_ip` (most-recent /api/generate Request der letzten 5min) erfasst. Stack-Dump (Threads, /proc kernel-stacks via sudo, gdb backtrace) nach `monitoring/stalls/<ts>_pid<N>.txt`. Sudoers in `/etc/sudoers.d/ollama-monitor`. Bei Detector-Restart werden orphan-Events automatisch geschlossen.
 - **Retention**: tiered — raw for 24 h, 5 s buckets for 7 days, 60 s buckets for 360 days.
   Run by `monitoring/retention.py` via the systemd timer `ollama-monitor-retention.timer`

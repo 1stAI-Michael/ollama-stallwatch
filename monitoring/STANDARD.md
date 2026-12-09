@@ -194,6 +194,67 @@ nach jedem Durchgang eine Zeile nach `maintenance_log` (Zeitpunkt, Erfolg, Dauer
 gelöschte Zeilen je Tabelle) — **auch wenn er scheitert**. Ohne das wäre ein
 gescheiterter Lauf von einem nie gestarteten nicht zu unterscheiden.
 
+**Eine WAL-Datenbank kopiert man mit `VACUUM INTO`, nicht mit `cp`.** Im
+WAL-Modus steht der jüngste Stand im `-wal`-Beiblatt, nicht in der Hauptdatei.
+Wer nur `monitor.db` kopiert, bekommt deshalb nicht den Stand, den er gerade
+gesehen hat. Richtig ist
+
+```bash
+sqlite3 monitoring/monitor.db "VACUUM INTO '/pfad/kopie.db'"
+```
+
+⚠️ **Auf ti-30 gibt es dieses Kommando nicht** (gemessen 26.11.2026: Paket `sqlite3` nicht
+installiert, `command -v sqlite3` leer; nur das Python-Modul ist da, 3.45.1). Die Zeile oben
+laeuft dort also nicht — `command not found`, Exit 127. Wer sie aus diesem Standard abschreibt
+und den Exit-Code nicht ansieht, hat am Ende **keine Kopie** und keine Fehlermeldung, die ihm das
+sagt. Der Weg, der ueberall geht, weil jede Python-Installation das Modul mitbringt:
+
+```python
+import sqlite3
+quelle = sqlite3.connect("file:monitoring/monitor.db?mode=ro", uri=True)
+quelle.execute("VACUUM INTO ?", ("/pfad/kopie.db",))
+quelle.close()
+```
+
+Beides gemessen, nicht abgeschrieben: der Schnipsel laeuft woertlich (eine `mode=ro`-Verbindung
+darf `VACUUM INTO` fahren), und das **Ziel darf nicht existieren** — Gegenprobe mit vorhandener
+Datei endet in `OperationalError: output file already exists`. Ein Wiederholungslauf, der die
+alte Kopie nicht vorher wegnimmt, scheitert also sichtbar und schreibt nicht halb.
+
+Ob das Kommando auf den anderen Maschinen liegt, sagt jede fuer sich (fA-2197) — hier steht nur,
+was auf ti-30 gemessen ist.
+
+Die Sicherung in Abschnitt 4 nimmt deshalb `sqlite3.backup()` — dieselbe
+Eigenschaft, derselbe Grund.
+
+**Wie der Fehlschlag aussieht, hängt vom Checkpoint-Stand ab — und der harmlos
+aussehende Fall ist der schlimmere.** Hier standen zwei Messungen gegeneinander,
+beide echt:
+
+| gemessen | Ergebnis des `cp` |
+|---|---|
+| GX-10-Ops, 05.11.2026 (fA-1922) | öffnet sich, erster Zugriff sagt `no such table` |
+| ti-30, 26.11.2026 (beim Bau des Wiederherstell-Stands auf `/srv/sicherung`) | öffnet sich, **liest sich normal**, 58.373 statt 58.607 Zeilen |
+
+Es ist kein Widerspruch, sondern dieselbe Ursache in zwei Zuständen: was noch
+nicht in die Hauptdatei geschrieben ist, fehlt der Kopie. Ist seit dem Anlegen
+nie ein Checkpoint gelaufen, fehlt das Schema selbst — dann kommt `no such
+table`. Ist es gelaufen, fehlen nur die Zeilen seither — dann **fehlt nichts
+Sichtbares**. Auf ti-30 war das `-wal`-Beiblatt mit 137 MB größer als die 136 MB
+Hauptdatei; die Kopie wirkte vollständig und war 234 Zeilen alt.
+
+Die Falle ist deshalb nicht, dass die Kopie leer ist — die Falle ist, dass `cp`
+**nicht scheitert**. Eine stille, lesbare, veraltete Kopie bemerkt niemand, und
+wer sie misst und das Ergebnis als Zustand meldet, hat eine zweite Wahrheit
+erzeugt. Der frühere Satz an dieser Stelle — „die Kopie kommt an, sie ist nur
+leer" — beschrieb nur den Zustand, in dem GX-10 gemessen hat, und hätte den
+anderen als Entlastung lesbar gemacht.
+
+**Eine gestellte Zeile muss die neueste sein.** Wer eine Probe mit einem
+künstlichen Datensatz füttert, der gegen `MAX(timestamp)` konkurriert, beweist
+nichts: eine 400 s alte gestellte Zeile neben echten jungen verliert und die
+Probe wird grün, obwohl nichts geprüft wurde (ebenfalls GX-10-Ops, 05.11.2026).
+
 **Jede stille Fehlerquelle bekommt eine Prüfung in `tests/stack_check.py`.**
 Derzeit drei:
 

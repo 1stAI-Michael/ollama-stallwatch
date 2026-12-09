@@ -16,10 +16,44 @@ sudo_path = "/usr/bin/sudo"
 container_name = "ollama"
 # Path to your docker-compose.yml (relative or absolute).
 compose_file = "../docker-compose.yml"
+# fA-2503: ollama's manifest tree ON THE HOST (the container's bind mount).
+# Used to resolve a model blob to a model name when the log line carries only
+# runner.model=<blob> instead of runner.name=<name> — which 0.40.6 does for
+# roughly a quarter of those lines. Leave it out and the model column stays
+# NULL in those cases (a missing measurement), instead of inheriting the
+# previous runner's name (a wrong one).
+models_dir = "../ollama/models/manifests"
 
 [api]
+# Bind address of the dashboard/REST API. On ti-30 this is the TAILNET address,
+# not 0.0.0.0 (fA-850): the dashboard has no authentication, and while it shows
+# no request contents it does show model names, client addresses and a timeline.
+# ThreadingHTTPServer binds exactly ONE address, so setting a concrete address
+# means localhost stops answering too — tests/stack_check.py follows this value
+# instead of assuming 127.0.0.1. Use "0.0.0.0" only where the host has no
+# untrusted network.
 host = "0.0.0.0"
 port = 3002
+
+# Optional (fA-2224). Fehlen diese drei Schluessel, verhaelt sich der Dienst
+# genau wie vorher — ein Lauscher, die Adresse aus `host`. Sie sind fuer den
+# Fall da, dass EIN Nachbar im sonst ferngehaltenen Netz einen einzelnen
+# Endpunkt braucht, und nur dafuer.
+#
+#   lan_host   zweite Bindeadresse (konkret, nicht 0.0.0.0 — sonst haengt der
+#              Port auch an den Docker-Bruecken)
+#   lan_allow  Freigabeliste der QUELLEN; Einzeladresse oder CIDR. Geprueft in
+#              verify_request, also vor dem Handler: eine fremde Adresse
+#              bekommt die Verbindung zugemacht.
+#   lan_routes Freigabeliste der PFADE, EXAKTER Vergleich. "/api/stalls" gibt
+#              also nicht "/api/stalls/<id>/stack" mit frei.
+#
+# Ist `lan_host` gesetzt, aber eine der beiden Listen leer, startet der zweite
+# Lauscher NICHT und sagt warum. Eine leere Liste ist hier nie "alles".
+#
+# lan_host = "192.168.7.130"
+# lan_allow = ["192.168.7.30"]
+# lan_routes = ["/api/gpu/live", "/api/stalls"]
 
 [gpu]
 # 1 Hz is the fleet standard (STANDARD.md). At <=5s the collector runs ONE
