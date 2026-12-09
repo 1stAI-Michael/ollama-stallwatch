@@ -30,15 +30,41 @@ does not answer on the practice LAN: the monitoring dashboard. From a LAN host o
 `192.168.7.30` a dead `:3002` is intended behaviour, not a fault. Measured 2026-09-13, re-measured
 2026-11-25; re-measure with `sudo ss -tlnp` rather than trusting this table.
 
+**What `ss` shows beyond this table, so a mismatch is not read as a gap** (measured 2026-12-09):
+`22` sshd, `53` systemd-resolved on `127.0.0.53`/`.54`, two high ports from `tailscaled` bound to
+the `tailscale0` interface only, and — while an agent session is open — one high port of the agent
+process itself on `127.0.0.1`. None of those is a stack service and none is exposed beyond
+localhost or the tailnet. The table covers the stack; it is not a full port inventory.
+
 | Port | Service | Bound to | LAN? | Set in |
 |---|---|---|---|---|
 | 11434 | ollama | `0.0.0.0` | yes | `BIND_IP` in `.env` |
 | 11435 | ollama-logproxy | `0.0.0.0` | yes | `BIND_IP` in `.env` |
+| 11436 | **ollama-backup** (ollama 0.40.21, Qwen4) | `0.0.0.0` | yes | `BIND_IP` in `.env`, service `ollama-backup` |
 | 3002 | monitoring dashboard/API | tailnet **and** `192.168.7.130` | only from `.30`, only 2 paths | `[api] host` / `lan_*` in `monitoring/config.toml` |
 | 3000 | openwebui | `0.0.0.0` | yes | `BIND_IP` + `OPENWEBUI_PORT` in `.env` |
 | 8001 | tei-embed | — | **off since 2026-10-20** | `profiles: ["aus"]` in `docker-compose.yml` |
 | 8082 | rerank-adapter | `0.0.0.0` | yes | `BIND_IP` in `.env` |
 | — | tei-rerank | container network only | no | reached through rerank-adapter |
+
+**`:11436` ist ein zweites ollama, und zwar absichtlich** (fA-2725, Michael 2026-12-09). It runs
+**0.40.21** while the clinical service stays on **0.40.6** — because Qwen4 as a GGUF loads only on
+0.40.21 (`unknown pre-tokenizer type: 'qwen4'` on 0.40.6), and 0.40.21 is rejected for the clinic
+(fA-2701: 33 of 60 reference answers shift, and `stabilisieren()` no longer holds there). Four
+things about it differ from every other service here, each on purpose:
+
+- **It does not start with `docker compose up -d`.** `profiles: ["backup"]`; bring it up with
+  `docker compose --profile backup up -d ollama-backup`.
+- **`restart: "no"`** — it does *not* come back by itself after a reboot. It holds 23.4 GiB of the
+  24 GB card while loaded, which would push the clinical model out unnoticed.
+- **Its own model store** (`ollama-backup/`, 96 GB, gitignored). A 0.40.21 instance never writes
+  into the clinical blob tree the four reference sets depend on.
+- **No reference set of its own, yet.** It is reachable so it can be *checked*, not so it can be
+  *used*; as long as no capability row points at it, nobody calls it on their own.
+
+Measurement knobs are env vars, not file edits: `BACKUP_GPUS` (which cards — `0` pins it to the
+3090 Ti, which measured **76 % faster** than spreading over both, because GPU 1 hangs off PCIe
+4.0 x4 with no P2P), `BACKUP_KV`, `BACKUP_GPU_OVERHEAD`, `BACKUP_KEEP_ALIVE`.
 
 **Where the line runs** (fA-850, Michael 2026-09-13) — the practice LAN counts as trusted, so
 services are not hidden from it merely for looking exposed. What is kept off it is **disclosure,
