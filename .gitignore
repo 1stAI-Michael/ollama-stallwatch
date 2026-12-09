@@ -1,5 +1,8 @@
 # Ollama data (models ~243 GB)
 ollama/
+# Modellspeicher der getrennten Backup-Instanz (fA-2725). 96 GB — ein 'git add .'
+# haette sie mitgenommen; gemessen 09.12.2026, bevor es passiert ist.
+ollama-backup/
 
 # Open WebUI data (DB, uploads, cache, vector_db)
 openwebui/

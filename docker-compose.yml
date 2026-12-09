@@ -151,6 +151,126 @@ services:
       timeout: 5s
       retries: 5
 
+  # ------------------------------------------------------------------
+  # ollama-backup — GETRENNTE Instanz auf 0.40.21, NUR fuer das Qwen4-Backup.
+  #
+  # Warum es diese zweite Instanz gibt (fA-2725, Michael 09.12.2026: "das Ziel ist
+  # vergleichbar mit GX-10 qwen4.0 wenn das mit getrenntes ollama auf 0.40.21
+  # erreicht wird dann leg los"):
+  #   Qwen4 laeuft unter vLLM auf dieser Maschine NICHT — 60,2 GB Modell gegen
+  #   ~26 GB RAM-Bereitstellung bei 30 GB im Rechner, zweimal per cgroup-OOM belegt
+  #   (09.12. 07:47:35 und 07:50:14). Als GGUF ueber ollama laeuft es (ti11, fA-2759:
+  #   Q4_K_M 23,8 GB auf der Karte, 61,6 Tk/s Decode bei 100k Prompt-Tokens) —
+  #   aber NUR auf 0.40.21. Der Flottenstand 0.40.6 lehnt die Datei ab
+  #   ("unknown pre-tokenizer type: 'qwen4'"), und 0.40.21 ist fuer die KLINIK
+  #   verworfen (fA-2701: 33 von 60 Referenzantworten anders, stabilisieren()
+  #   traegt dort nicht mehr). Darum getrennt statt umgestellt.
+  #
+  # Vier Entscheidungen, die bewusst so sind:
+  #   1. profiles: ["backup"] — der Dienst startet NICHT mit `docker compose up -d`.
+  #      Nur auf Zuruf: `docker compose --profile backup up -d ollama-backup`.
+  #   2. restart: "no" — er kommt nach einem Neustart NICHT von allein zurueck.
+  #      Eine Instanz, die 23,8 GB der 24-GB-Karte haelt, darf nicht unbemerkt
+  #      wieder dastehen; das klinische Modell waere dann draussen.
+  #   3. EIGENER Modellspeicher (ollama-backup/, nicht ollama/). Eine 0.40.21-Instanz
+  #      schreibt nie in den klinischen Blob-Baum.
+  #   4. Port nur auf 127.0.0.1. Port-Exposition ist Tabu SICHERHEIT; dass der
+  #      Koordinator von TI-NAS-07 herankommt, ist ein EIGENER Entscheid und steht
+  #      in fA-2725 offen. Zum Messen und Vergleichen genuegt localhost.
+  # ------------------------------------------------------------------
+  ollama-backup:
+    logging: *logdefaults
+    image: ollama/ollama:0.40.21
+    container_name: ollama-backup
+    profiles: ["backup"]
+    restart: "no"
+    networks: [openllm-net]
+
+    # Auf Michaels Entscheid vom 09.12.2026 ("Jetzt aufs LAN, wie :11434") dieselbe
+    # Bindung wie der klinische Dienst, damit der Koordinator von TI-NAS-07 den
+    # Rueckfall ansprechen kann. Nach fA-850 zulaessig: dieser Port gibt nichts zu
+    # LESEN, was :11434 nicht schon bietet — ferngehalten wird Offenlegung, nicht
+    # Faehigkeit. Zurueck auf localhost ist eine Zeile:
+    #   ports: ["127.0.0.1:11436:11434"]
+    #
+    # ⚠️ Der Endpunkt hat noch KEINEN eigenen Referenzsatz. Er ist erreichbar, damit
+    # er geprueft werden kann — nicht, damit er benutzt wird. Solange keine
+    # Faehigkeitszeile auf ihn zeigt, ruft ihn niemand von allein (fA-2725).
+    ports:
+      - "${BIND_IP}:11436:11434"
+      - "${BIND_IP_WLAN}:11436:11434"
+
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+
+    # Eigener Speicher, getrennt vom klinischen Baum.
+    volumes:
+      - ${DATA_ROOT}/ollama-backup:/root/.ollama
+
+    environment:
+      # Ein Slot, ein Modell: diese Instanz teilt sich EINE Karte mit der klinischen.
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_MAX_QUEUE: "8"
+      OLLAMA_NO_CLOUD: "true"
+
+      # 2m statt 10m: die Karte muss schnell zurueck. Ein Kaltstart kostet ~90 s,
+      # und das ist der bewusst gezahlte Preis dafuer, dass das klinische Modell
+      # nicht hinter einer leerlaufenden Backup-Instanz wartet.
+      # 2m im Normalfall, damit die Karte schnell zurueck ist. Fuer einen Messabend
+      # ist das zu kurz: zwischen zwei Proben wuerde das Modell entladen und jeder
+      # Kaltstart kostet 45-80 s, was die Zahlen verwaessert. Dann:
+      #   BACKUP_KEEP_ALIVE=15m BACKUP_GPUS=0 docker compose --profile backup up -d ollama-backup
+      OLLAMA_KEEP_ALIVE: "${BACKUP_KEEP_ALIVE:-2m}"
+
+      # Dasselbe Fenster wie ti11s Messung und wie die DIWA-Spezifikation.
+      OLLAMA_CONTEXT_LENGTH: "131072"
+
+      # KV-Cache-Typ. f16 ist die Vorgabe UND ti11s Messbedingung (fA-2759) — also
+      # der Stand, gegen den verglichen wird. q8_0 halbiert den Cache (bei 128k rund
+      # 3,2 -> 1,6 GB) und macht damit Platz fuer Gewichte auf der Karte.
+      # ACHTUNG: das aendert Inferenzergebnisse. Es ist hier ein MESSSCHALTER auf einer
+      # Instanz ohne Faehigkeitszeile und ohne Referenzsatz; fuer einen Betrieb waere es
+      # Tabu ERGEBNIS und braucht Michaels Ansage je Fall.
+      OLLAMA_KV_CACHE_TYPE: "${BACKUP_KV:-f16}"
+      OLLAMA_FLASH_ATTENTION: "1"
+
+      # NULL Reserve, anders als beim klinischen Dienst (dort 2 GiB). Begruendung,
+      # gemessen 09.12.2026: mit 2 GiB Reserve passen auf GPU 0 nur 18,0 GiB Gewichte,
+      # ti11 hat 23,8 GB auf der Karte — die fehlenden ~6 GB Schichten rechnen auf der
+      # CPU, und DAS ist der Durchsatzunterschied (7,2 gegen 76,7 Token/s), nicht die
+      # Kartenaufteilung. Die Reserve ist dafuer da, dass sich zwei Modelle eine Karte
+      # teilen; diese Instanz hat sie waehrend ihres Laufs allein, und mit
+      # BACKUP_GPUS=0 sieht sie die zweite Karte gar nicht.
+      # Preis: kein Polster. Reicht es nicht, legt ollama Schichten auf die CPU —
+      # es wird langsamer, es stuerzt nicht ab.
+      OLLAMA_GPU_OVERHEAD: "${BACKUP_GPU_OVERHEAD:-0}"
+
+      # An, damit ein Fehlschlag lesbar ist. ACHTUNG: der Monitoring-Log-Parser
+      # folgt `docker compose logs ollama` — er liest diese Logs NICHT. Was hier
+      # passiert, steht in keiner Auswertung.
+      OLLAMA_DEBUG: "1"
+
+      # Welche Karten diese Instanz sieht. "all" = beide (ollama verteilt dann
+      # schichtweise, gemessen 08.12.: 23,1 GiB auf GPU 0 + 12,9 GiB auf GPU 1).
+      # "0" = nur die 3090 Ti. Das ist hier eine ECHTE Frage und keine Vorliebe:
+      # GPU 1 haengt an PCIe 4.0 x4 und es gibt kein P2P zwischen den Karten, also
+      # kreuzt jedes Token die schmale Leitung, sobald Schichten dort liegen. ti11
+      # hat Q4_K_M mit 23,8 GB auf EINER Karte gemessen (fA-2759) — es passt also
+      # vermutlich auch allein auf GPU 0. Umschalten ohne Dateiaenderung:
+      #   BACKUP_GPUS=0 docker compose --profile backup up -d ollama-backup
+      NVIDIA_VISIBLE_DEVICES: "${BACKUP_GPUS:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+
+    runtime: nvidia
+
+    healthcheck:
+      test: ["CMD", "ollama", "ps"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
   tei-embed:
     # ABGESCHALTET am 20.10.2026 auf Michaels Ansage (fA-1311 / fA-1575).
     # Switched off 2026-10-20 — kept, not deleted: a compose profile takes it out of
