@@ -194,6 +194,19 @@ is fixed before measuring and a cold container no longer differs from a warm one
 is a real finding again; the earlier note "a red after a restart is known and harmless" no longer
 applies.
 
+**On 0.40.21 the unscored pass is superfluous, and that is measured, not assumed** (2026-12-09,
+fA-2794). On a mirror container carrying *exactly* this service's settings — the environment diff
+against it was empty, only the engine version differed — five runs of medgemma (cold, disturbed,
+with unload, without unload, and the control case **without** stabilizing) reported the **same
+three** deviations, the control case included. So the cold/warm divergence is gone there; on
+0.40.6 it is present and the control case goes red. Keep the pass: it is load-bearing here and
+merely costs 100–110 s there, and one check that holds on both versions is worth more than 100
+saved seconds. Why the divergence disappears is **open** — the obvious prefix-cache explanation was
+checked and refuted, because the log line `forcing full prompt re-processing` appears in *both*
+versions (244 times under 0.40.6, 95 under 0.40.21). The same effect is absent altogether on a
+single-GPU host (ti11, V100: with and without the pass, 12/12 identical, fA-2765), so it is
+machine-specific, not model- or engine-specific.
+
 **And it only holds in an undisturbed window.** The unscored pass fixes the slot state, but a
 *different* model called in between evicts this one, the slot starts over, and what then gets
 measured is the **un**stabilized branch — reported as exactly the entry the control case
@@ -241,6 +254,24 @@ Only `gemma3:27b` and medgemma actually depend on the slot state — for `qwen3.
 stabilizing control case stays **green**, because cold and warm answers are identical there anyway.
 Their references are therefore backed by a different control: one signature bent in a copy of the
 reference must make `--vergleichen` report exactly that entry.
+
+**Three of these sets are not clinical, and the `clinical_` in the filename misleads** (Michael,
+2026-12-09). The sets were created because of the **engine** change, not because of the clinic:
+
+| Reference set | what the model actually does | clinical? |
+|---|---|---|
+| `qwen3.6:35b-a3b-q4_K_M` | Michael's own mail: `email_einordnen` (num_ctx 768) and `email_uebersetzen` (num_ctx 8192), temperature 0.1 | **no** — his words: "unkritisch" |
+| `gemma3:27b` | splitting receipts into pages inside the OCR chain | **no**, and it is to be replaced anyway |
+| `qwen3.5:27b` | the clinic **and** the OCR chain (document extraction, classification) | **yes, both** |
+| `alibayram/medgemma:27b` | the clinic | **yes** |
+
+Consequences worth keeping. An engine change touches **two** clinical models, not eight: of 6,279
+successful calls in 30 days at most 799 are clinical (12.7 %), so a medical review covers **24**
+answers, not 60. Before repeating any sentence of the form "N of 60 reference answers changed",
+check which of them are clinical at all. `qwen3.5` needs a **second, non-clinical** task set for
+its chain work — its clinical set does not cover it and would stay green. And new sets must never
+be named `clinical_*`; the existing `gemma3` file is **not** renamed, because changing a reference
+path is exactly the kind of edit that fails silently — its role is recorded here instead.
 
 ### Inside the Open WebUI Container
 
@@ -398,6 +429,21 @@ increasing it"}`. The same request below the limit still answers 200, so the swi
 simply always reject. The error names the **true** token count regardless of `num_ctx`, which
 makes `num_ctx: 8, num_predict: 1, truncate: false` an exact tokenizer — per model, since the
 same text is 4635 tokens for `gemma2:2b` and 6515 for `phi3:3.8b`.
+
+**Two limits on that tokenizer, both measured 2026-12-09 (fA-2807).** First, ollama silently
+raises a very small `num_ctx` to **256**, on *both* 0.40.6 and 0.40.21 — sent 1, 8, 64 or 128, the
+rejection reports a cap of 256, while 256, 512 and 1024 pass through. A prompt under roughly 256
+tokens therefore answers 200 and yields **no** count; above it the 400 arrives in **0.0 s**, so the
+count costs no prefill, which is what makes it usable as a gate. Second, **it is model-dependent**:
+for `qwen3.6:35b-a3b-q4_K_M` the switch does not work at all. The same 8040-character text that
+medgemma reports as 1930 tokens — and that medgemma truncates to 259 at a cap of 512 — runs through
+`qwen3.6` **in full** (`prompt_eval_count` 1932) at caps of 256, 512 and 4096 alike, with and
+without `truncate: false`, and the 22-second load times show a reload did happen. So neither the
+rejection nor the half-truncation applies there. Why is unmeasured; suspects are the MoE
+architecture and the single-slot cut. Anything built on this switch must therefore be verified
+**per model**, and `prompt_eval_count` from the reply is the more reliable source. There is no
+token endpoint either way: `/api/tokenize`, `/api/detokenize`, `/api/count_tokens`, `/v1/tokenize`
+and `/tokenize` all answer 404 `text/plain` on both versions, and `/api/embed` answers 501.
 
 **On the output side it is a silent context shift, not an abort.** Input 1198 tokens plus
 `num_predict: 2000` at `num_ctx: 2048` returns HTTP 200 with `eval_count: 2000` — 1150 tokens

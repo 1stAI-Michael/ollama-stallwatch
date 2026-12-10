@@ -62,17 +62,54 @@ services:
     #     (Architektur, Kontextlaenge, Faehigkeiten Zeichen fuer Zeichen gleich).
     #   Wer nur den Kanarienvogel misst, ueberschaetzt den Schaden; wer nur medgemma
     #     misst, unterschaetzt ihn.
-    #   Der TRAGENDE Grund ist aber nicht die Zahl: `stabilisieren()` traegt auf 0.40.21
-    #     nicht mehr. Es faengt terminologie-1 dort nicht mehr ein UND verschiebt
-    #     negativ-1 selbst; der Slot-Zustand wirkt auf fuenf Eintraege statt auf einen.
-    #     Eine neue Referenz auf 0.40.21 waere also reproduzierbar und gruen - und wuerde
-    #     einen Slot-Effekt als Modell-Antwort festschreiben.
-    #   Reihenfolge fuer den naechsten Versuch: ERST stabilisieren() auf 0.40.21 wieder
-    #     tragfaehig machen (oder belegen, warum es dort entbehrlich ist), DANN eine
-    #     Referenz. Nicht umgekehrt. Das ist Arbeit an unserem Pruefmittel, nicht an ollama.
     #   ti11 fuhr am 07.12. auf 0.40.21 und bleibt dort (fA-2677, Nachfrage fA-2722). Die
     #     Flotte ist damit NICHT gleich: gleicher Tag plus gleicher Digest heisst auf den
-    #     zwei Maschinen jetzt nachweislich verschiedene Antworten.
+    #     zwei Maschinen nachweislich verschiedene Antworten.
+    #
+    # BERICHTIGT AM 09./10.12.2026 (fA-2794, fA-2791). Hier stand als TRAGENDER Grund
+    # gegen 0.40.21, `stabilisieren()` traege dort nicht mehr - es fange terminologie-1
+    # nicht mehr ein, verschiebe negativ-1 selbst, der Slot-Zustand wirke auf fuenf
+    # Eintraege statt auf einen. Das haelt NICHT, und zwar aus zwei Gruenden:
+    #   1. Der Lauf vom 08.12. war GESTOERT. Im Fenster 09:09-12:29 UTC lagen 445
+    #      Produktionsrufe (782 Rufe gesamt, sieben rotierende Modelle, 61 Kaltstarts).
+    #      Unsere eigene Regel sagt: ein gestoerter Lauf gilt nicht, gruen oder rot. Der
+    #      Vorfall, der diese Regel ausgeloest hat, hatte 18 Fremdrufe - hier sind es 445.
+    #   2. Ungestoert gemessen ist das GEGENTEIL. Am 09.12. 17:45-18:05 UTC, auf einem
+    #      Spiegel-Behaelter mit GENAU den Werten dieses Dienstes (Unterschiedsliste leer,
+    #      nur die Motorfassung anders), medgemma, null Praxisrufe in jedem Fenster:
+    #      fuenf Laeufe - kalt, gestoert, mit Entladen, ohne Entladen, und der
+    #      Kontrollfall OHNE Stabilisierung - melden ALLE dieselben drei Abweichungen.
+    #      Auf 0.40.21 ist `stabilisieren()` also nicht kaputt, sondern ENTBEHRLICH:
+    #      der Kalt/Warm-Unterschied ist dort verschwunden. Auf 0.40.6 ist er da, der
+    #      Kontrollfall wird hier rot - das Pruefmittel bleibt also noetig, solange
+    #      dieser Dienst auf 0.40.6 laeuft. Warum der Effekt verschwindet, ist OFFEN;
+    #      die Prefix-Cache-Erklaerung ist geprueft und widerlegt (die Zeile "forcing
+    #      full prompt re-processing" steht in BEIDEN Fassungen).
+    #   Folge fuer die Zahl oben: die 33 von 60 stammen aus demselben gestoerten Fenster.
+    #     Fuer medgemma reproduzieren die 3/12 ungestoert exakt - dieselben drei Eintraege.
+    #     gemma3 6/12, qwen3.5 5/12, qwen3.6 9/12 sind UNGEPRUEFT. gemma2 ist geloescht.
+    #   Und die drei medgemma-Abweichungen sind inhaltlich beschrieben (fA-2794, Decke
+    #     auf 1200 gehoben, alle done_reason=stop): klassifikation-1 ist Kosmetik und
+    #     laesst einen VORBESTEHENDEN Modellfehler unberuehrt (medgemma vertauscht die
+    #     ICD-Kapitel IX und XI, fA-2804 - das heilt kein Motor); terminologie-1 wechselt
+    #     von Liste zu Fliesstext und verengt eine Definition; negativ-1 ist eine
+    #     Umformulierung bei gleichem Inhalt. KEINE fuehrt einen neuen Sachfehler ein.
+    #   Gegen den Umstieg steht damit nicht mehr das Pruefmittel, sondern das, was
+    #     keine Messung ersetzt: die aerztliche Abnahme der geaenderten Antworten
+    #     (fA-2804). Dafuer sind es 24 Antworten, nicht 60 - qwen3.6 ist Michaels
+    #     Mail-Uebersetzung und gemma3 die Belege-Seitentrennung, beide nicht klinisch
+    #     (Michael, 09.12.2026).
+    #   Dazu ein gemessener NUTZEN, der nichts mit Qwen4 zu tun hat: qwen3.6 ist auf
+    #     0.40.21 rund 2,5-mal schneller auf kurzen Prompts (0,48-0,58 s -> 0,17-0,20 s
+    #     warm, Decode 88,7 -> 97,8 Tk/s). Das ist ti11s Messung auf ti11 (fA-2801), auf
+    #     diesem Wirt UNGEMESSEN.
+    #   Der Rueckweg ist gemessen offen: Starten, Laden und Rechnen unter 0.40.21
+    #     schreiben NICHTS in den Modellspeicher (Baum-Signatur vor und nach identisch).
+    #     0.40.21 loescht und legt beim Start nur ein LEERES manifests-v2 neu an und
+    #     startet darum nicht gegen einen nur lesbaren Modellbaum. Was ein pull, create
+    #     oder rm dort tut, ist ungemessen.
+    #   Offen vor einem neuen Versuch: qwen3.5 ungestoert messen (der Lauf vom 09.12.
+    #     18:37 war wieder gestoert und gilt nicht) und die aerztliche Abnahme.
     image: ollama/ollama:0.40.6
 
     container_name: ollama
