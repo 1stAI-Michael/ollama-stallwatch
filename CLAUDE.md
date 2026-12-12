@@ -63,8 +63,18 @@ things about it differ from every other service here, each on purpose:
   *used*; as long as no capability row points at it, nobody calls it on their own.
 
 Measurement knobs are env vars, not file edits: `BACKUP_GPUS` (which cards — `0` pins it to the
-3090 Ti, which measured **76 % faster** than spreading over both, because GPU 1 hangs off PCIe
-4.0 x4 with no P2P), `BACKUP_KV`, `BACKUP_GPU_OVERHEAD`, `BACKUP_KEEP_ALIVE`.
+3090 Ti), `BACKUP_KV`, `BACKUP_GPU_OVERHEAD`, `BACKUP_KEEP_ALIVE`.
+
+**The "76 % faster when pinned" that stood here does not carry, and the correction is measured**
+(2026-12-11, fA-2829). It came from fA-2725's four throughput runs — 4.1 Tk/s over both cards
+against 7.2 Tk/s on card 0 — and those ran on `qwen4:35b-a3b-q4_K_M` from the **ollama registry**
+(41 layers, sampling baked in), not on ti11's ggml-org file (40 layers) that the clinical service
+runs today. That same ticket already retracted those four numbers for being the wrong artifact.
+Today's production artifact decodes at **87–89 Tk/s spread over both cards** (llama-server's own
+`eval time`, four requests, 3.5k–27.7k prompt tokens) — twelve times the pinned figure of that
+run, so the percentage cannot be transferred. The reason GPU 1 is expected to cost something
+stands (PCIe 4.0 x4, no P2P), but **how much it costs this artifact is unmeasured**: there is no
+pinned-against-spread run on it, on either instance. Do not quote a number for it until there is.
 
 **Where the line runs** (fA-850, Michael 2026-09-13) — the practice LAN counts as trusted, so
 services are not hidden from it merely for looking exposed. What is kept off it is **disclosure,
@@ -422,6 +432,27 @@ count, and there is no tokenizer endpoint (`/api/tokenize` → 404 on 0.40.6). I
 the line `slot … new prompt, n_ctx_slot = 2048, n_keep = 4, task.n_tokens = 1027` carries the
 *truncated* count, and `slot release: … truncated = 0` reads **0 even for a truncated
 request** — a field with the right name that stays 0 when it happened.
+
+**Two different numbers are both called "prompt tokens", and the log carries the one you
+probably don't want** (measured 2026-12-11 on 0.40.21, fA-2807/fA-2829). `prompt_eval_count` in
+the API reply is the **full** prompt length; the log line `prompt eval time = … / N tokens`
+counts only the tokens actually **re-computed**, so a prefix-cache hit makes it collapse. In a
+115-run batch window, 14 of 119 requests had the two diverge — 12 of them repeats of the same
+prompt, where the file said 3,910–4,527 and the log said **1, 2, 3 or 5**. A production request
+the same morning: 16,602 tokens in the reply, **4** in the log. Neither number is wrong; they
+count different things. Read a prompt length from the reply, not from the log, and when a
+result file carries such a column, write down which of the two it holds — 5 instead of 4,527
+looks like a short case, not like an error.
+
+**A truncation parks the value, it does not spread it** — which makes it checkable after the
+fact, without `done_reason` and without the `truncate: false` switch. The cut lands
+deterministically at `n_keep + (num_ctx − n_keep)/2`: **4,098** at `num_ctx 8192`, **65,538** at
+131072. So a set of runs with no `prompt_eval_count` anywhere in a narrow band around that
+figure provably had nothing cut, and conversely several runs reporting *exactly* that figure are
+the signature of the cut, not a coincidence. Used 2026-12-11 to establish, from 66 distinct
+values with none between 4,080 and 4,110, that no case of a 100-run clinical batch was
+truncated — and cross-checked against 50 counts measured independently through the
+`truncate: false` oracle, which agreed in 50 of 50.
 
 **What does work: `truncate: false` in the request body** turns the silent cut into
 `HTTP 400 {"error":"request (4635 tokens) exceeds the available context size (2048 tokens), try

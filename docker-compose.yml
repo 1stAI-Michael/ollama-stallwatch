@@ -110,7 +110,19 @@ services:
     #     oder rm dort tut, ist ungemessen.
     #   Offen vor einem neuen Versuch: qwen3.5 ungestoert messen (der Lauf vom 09.12.
     #     18:37 war wieder gestoert und gilt nicht) und die aerztliche Abnahme.
-    image: ollama/ollama:0.40.6
+    # UMGESTELLT 10.12.2026 auf Anweisung von TI-NAS-07-Flows (fA-2829), auf Michaels
+    #   GO im gemeinsamen Auftrag vom selben Tag ("Mein GO habt Ihr") und seiner Freigabe
+    #   ~08:55 UTC, die genau DIESEN Wert auf Zuruf von Flows erlaubt - beide Richtungen.
+    #   Gewechselt wurde IN DIESEM GRIFF nur die Motorfassung. OLLAMA_CONTEXT_LENGTH,
+    #   Modell-Tags, Quantisierung und Sampling blieben unberuehrt: Flows' Anweisung nannte
+    #   zusaetzlich "kein CONTEXT_LENGTH am Dienst", und das ist ein EIGENER Tabu-ERGEBNIS-
+    #   Wert, den die Freigabe nicht deckte. Gemessen vorgelegt, und Flows hat berichtigt:
+    #   gemeint war "unveraendert lassen", es steht weiter auf 131072.
+    #   NACHTRAG 10:34 UTC: OLLAMA_NUM_PARALLEL ging 2 -> 1, als EIGENER Handgriff mit
+    #   eigener Freigabe (Michael erstbehaendig). Begruendung unten an der Variablen.
+    #   Rueckweg: diese Zeile auf 0.40.6, `docker compose up -d ollama`. Wirkt erst beim
+    #   Neuanlegen des Behaelters, nicht beim restart.
+    image: ollama/ollama:0.40.21
 
     container_name: ollama
     restart: unless-stopped
@@ -137,8 +149,56 @@ services:
       # ── Scheduling & Queuing ──
       # 2 parallel slots for concurrent request batching; MoE benefits from parallelism.
       # 2 parallele Slots fuer Request-Batching; MoE profitiert von Parallelitaet.
-      OLLAMA_NUM_PARALLEL: "2"
-      OLLAMA_MAX_LOADED_MODELS: "2"
+      # 10.12.2026: 2 -> 1. Michael erstbehaendig ("TI-30 soll NUM_PARALLEL=1 machen das war
+      #   historie als wir noch die embedding modelle auf TI-30 am laufen hatten") und in
+      #   seinem Plan ("ti-30 einen slot 132k Produktion"); Anweisung TI-NAS-07-Flows, fA-2829.
+      #   Die 2 war ein Rest aus der Zeit mehrerer KLEINER Modelle. Fuer einen einzigen grossen
+      #   ist sie Ballast, denn der KV-Cache ist num_ctx x num_parallel als SUMME: gemessen am
+      #   DEBUG-Protokoll dieses Dienstes am 10.12. unter 0.40.21, bei num_ctx 131072 und
+      #   parallel 2 -> qwen3.5:27b runner.vram 32,4 GiB und medgemma:27b 16,7 GiB, BEIDE auf
+      #   Karte 0 UND 1. Karte 1 haengt an PCIe 4.0 x4 ohne P2P, Verteilen kostet also etwas.
+      #   WIEVIEL - berichtigt am 11.12.2026 (fA-2829): die hier zuvor genannten 76 % sind
+      #   ZURUECKGEZOGEN. Sie stammten aus dem Registry-Artefakt (41 Schichten, Sampling
+      #   eingebacken, 4,1 gegen 7,2 Tk/s), nicht aus dem Produktionsartefakt, das dieser
+      #   Dienst faehrt. Am Produktionsartefakt gemessen: gepinnt +9/+10 % beim Dekodieren,
+      #   aber -29/-33 % beim Prefill. Das ergibt einen Gleichstand bei einem Verhaeltnis
+      #   Prompt/Antwort von 11,5 - klinische Faelle liegen bei 28-46, dort ist VERTEILT
+      #   besser; VIVO liegt bei 1,1-1,7 und Mail bei 0,3, dort waere gepinnt besser.
+      #   Mit einem Slot passt Qwen4 bei 131k allein auf die 3090 Ti.
+      #   OFFEN und bewusst nicht gemessen (Michael: "sofort, ohne Vergleich"): ob der Wechsel
+      #   2 -> 1 die klinischen Antworten verschiebt. Die Referenzsaetze sind mit parallel=2
+      #   entstanden, und die Antwort haengt auf diesem Wirt am Slot-Zustand. Die am 10.12.
+      #   09:58 UTC bestaetigte Abweichungsmenge (medgemma 3, qwen3.5 5) gilt fuer parallel=2.
+      OLLAMA_NUM_PARALLEL: "4"
+      # 11.12.2026 19:5x UTC: 1 -> 4, auf Michaels Ansage "ok dann gib die 4 slots frei".
+      #   VORHER VALIDIERT, weil Slot-Zuschnitt Tabu ERGEBNIS ist (alle.md). Gemessen am
+      #   11.12. auf einer Wegwerf-Instanz mit Hartlink-Kopie des Modellspeichers, Qwen4
+      #   Q4_K_M, sonst gleiche Einstellungen, klinischer Dienst unberuehrt:
+      #     A  ergebnisneutral: 1 Slot gegen 4 Slots, temperature 0, seed 42
+      #        -> 5 von 5 Antworten BITGLEICH. Vorbedingung in beiden Armen je 5/5
+      #        in sich bitgleich, sonst haette der Vergleich nichts gesagt.
+      #        (Zum Vergleich: die KARTENWAHL aendert 4 von 5 Antworten - fA-2829.)
+      #     B  lasttauglich: 4 gleichzeitige Rufe mit je ~12k Prompt, fuenf Runden,
+      #        null Fehlschlaege, Einzeldauern dicht beisammen (2,32-2,65 s in Runde 4)
+      #        -> die Rufe laufen wirklich nebeneinander, nicht seriell.
+      #     C  acht Rufe gegen vier Slots: alle HTTP 200 (MAX_QUEUE=16 traegt).
+      #     D  VRAM 35.802 von 40.875 MiB = 88 %, 0 Fehler im Instanz-Protokoll.
+      #   Je Slot kostet 131k gemessen 3.200 MiB VRAM (2.560 Haupt-KV + 640 zweiter Cache);
+      #   bei SECHS Slots verschiebt ollama 4,8 GiB Gewichte ins RAM und der einzelne Ruf
+      #   bricht von 99 auf 63,9 Tk/s ein - darum 4 und nicht mehr.
+      #   ACHTUNG: NUM_PARALLEL gilt fuer JEDES Modell. Das war am 11.12. unkritisch, weil
+      #   nur noch Qwen4 131k gefahren wird (Michael: "es gibt keinen qwen 3.6 prompt mehr").
+      #   Kommt ein zweites grosses Modell zurueck, ist dieser Wert neu zu pruefen -
+      #   ollama faellt dann still auf weniger Slots zurueck (runner.parallel im DEBUG-Log).
+      # 10.12.2026: 2 -> 1, auf Michaels Ansage "1 Slot 1 Model auf den GPU's".
+      #   Ein Slot UND ein Modell. War vorher ohnehin faktisch 1: Qwen4 belegt bei
+      #   num_ctx 131072 gemessen 21,0 GiB von 24,5 auf Karte 0, daneben passt kein
+      #   zweites grosses Modell. Explizit auf 1 heisst, dass ollama auch nicht mehr
+      #   versucht, ein zweites ueber Karte 1 zu verteilen (PCIe 4.0 x4, kein P2P).
+      #   PREIS, gemessen und gemeldet: jeder Modellwechsel ist jetzt ein vollstaendiger
+      #   Kaltstart. medgemma 67 s, qwen3.5 17-100 s, Qwen4 38 s Ladezeit. Solange die
+      #   Kette noch zwischen Modellen wechselt, zahlt sie das je Wechsel.
+      OLLAMA_MAX_LOADED_MODELS: "1"
       # ── Kein Weg nach draussen ──
       # 0.40.x ruft beim Start von sich aus
       # https://ollama.com/api/experimental/model-recommendations und wiederholt das
